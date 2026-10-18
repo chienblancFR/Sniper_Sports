@@ -200,6 +200,11 @@ FOOT_XI_PROBABLE_ACTIF = _env_bool("FOOT_XI_PROBABLE_ACTIF", True)
 FOOT_XI_TOLERANCE = int(os.environ.get("FOOT_XI_TOLERANCE", "2"))  # absents XI type sans malus
 FOOT_XI_MALUS_PAR_ABSENT = float(os.environ.get("FOOT_XI_MALUS_PAR_ABSENT", "0.05"))
 FOOT_XI_MALUS_MAX = float(os.environ.get("FOOT_XI_MALUS_MAX", "0.25"))
+# XI type = minutes pondérées des N derniers matchs de ligue (0 = saison entière)
+FOOT_XI_RECENT_N = int(os.environ.get("FOOT_XI_RECENT_N", "6"))
+FOOT_XI_RECENT_DECAY = float(os.environ.get("FOOT_XI_RECENT_DECAY", "0.85"))
+# Ne pas maluser λ blessures si rotation calendrier probable (coupe/congestion)
+FOOT_XI_MALUS_SKIP_ROTATION = _env_bool("FOOT_XI_MALUS_SKIP_ROTATION", True)
 # Proxy rotation calendrier (fatigue / coupe UEFA juste après) → malus λ avant lineups H-1
 FOOT_XI_ROTATION_ACTIF = _env_bool("FOOT_XI_ROTATION_ACTIF", True)
 FOOT_XI_CUP_APRES_MALUS = float(os.environ.get("FOOT_XI_CUP_APRES_MALUS", "0.10"))
@@ -208,7 +213,7 @@ FOOT_XI_FATIGUE_MALUS = float(os.environ.get("FOOT_XI_FATIGUE_MALUS", "0.05"))
 FOOT_XI_AUDIT_ACTIF = _env_bool("FOOT_XI_AUDIT_ACTIF", True)
 FOOT_XI_AUDIT_HEURES_MAX = float(os.environ.get("FOOT_XI_AUDIT_HEURES_MAX", "1.5"))
 FOOT_XI_AUDIT_HEURES_MIN = float(os.environ.get("FOOT_XI_AUDIT_HEURES_MIN", "0.05"))
-_cache_xi_type: dict[tuple[int, int], list[tuple[str, str]]] = {}
+_cache_xi_type: dict[tuple, list[tuple[str, str]]] = {}
 _cache_injuries_ids: dict[tuple[int, int], set[str]] = {}
 _xi_probable_logue = False
 _xi_rotation_logue = False
@@ -2298,20 +2303,15 @@ async def _injury_player_ids(session, fixture_id, team_id) -> set[str]:
     return ids
 
 
-async def _xi_type_players(session, team_id, saison_correcte) -> list[tuple[str, str]]:
-    """
-    XI type = 11 joueurs avec le plus de minutes (toutes ligues CHAMPIONNATS).
-    Retourne [(player_id, name), ...] — cache (team_id, saison).
-    """
-    key = (int(team_id), int(saison_correcte))
-    if key in _cache_xi_type:
-        return _cache_xi_type[key]
-
+async def _xi_type_players_saison(session, team_id, saison_correcte) -> list[tuple[str, str]]:
+    """Fallback : top-11 minutes saison (ligues CHAMPIONNATS)."""
     all_players_res = []
     page = 1
     try:
         while True:
-            url_players = f"{URL_FOOTBALL}/players?team={team_id}&season={saison_correcte}&page={page}"
+            url_players = (
+                f"{URL_FOOTBALL}/players?team={team_id}&season={saison_correcte}&page={page}"
+            )
             res_players = await fetch_async(session, url_players, HEADERS_FB)
             if not res_players or not res_players.get("response"):
                 break
@@ -2321,11 +2321,9 @@ async def _xi_type_players(session, team_id, saison_correcte) -> list[tuple[str,
                 break
             page += 1
     except Exception:
-        _cache_xi_type[key] = []
         return []
 
     if not all_players_res:
-        _cache_xi_type[key] = []
         return []
 
     champ_ids = {c["id"] for c in CHAMPIONNATS}
@@ -2346,20 +2344,121 @@ async def _xi_type_players(session, team_id, saison_correcte) -> list[tuple[str,
         player_minutes.append((p_id, p_name, mins))
 
     player_minutes.sort(key=lambda x: x[2], reverse=True)
-    xi = [(p[0], p[1]) for p in player_minutes[:11]]
+    return [(p[0], p[1]) for p in player_minutes[:11]]
+
+
+async def _xi_type_players_recent(
+    session, team_id, saison_correcte, ligue_id: int
+) -> list[tuple[str, str]]:
+    """
+    Top-11 minutes pondérées des N derniers FT de ligue (decay géométrique).
+    Match le plus récent = poids 1, puis DECAY^1, DECAY^2, …
+    """
+    n = max(1, FOOT_XI_RECENT_N)
+    decay = min(1.0, max(0.1, FOOT_XI_RECENT_DECAY))
+    url_fx = (
+        f"{URL_FOOTBALL}/fixtures?team={int(team_id)}&league={int(ligue_id)}"
+        f"&season={int(saison_correcte)}&last={n}"
+    )
+    res_fx = await fetch_async(session, url_fx, HEADERS_FB)
+    rows = (res_fx or {}).get("response") or []
+    finished = []
+    for item in rows:
+        fx = item.get("fixture") or {}
+        status = ((fx.get("status") or {}).get("short") or "").upper()
+        if status not in _FINISHED_FX:
+            continue
+        fid = fx.get("id")
+        dt = _parse_kickoff_dt(fx.get("date"))
+        if fid is None or dt is None:
+            continue
+        finished.append((dt, int(fid)))
+    finished.sort(key=lambda x: x[0], reverse=True)
+    finished = finished[:n]
+    if len(finished) < 3:
+        return []
+
+    weighted: dict[str, list] = {}  # pid -> [w_mins, name]
+    for i, (_dt, fid) in enumerate(finished):
+        w = decay ** i
+        res_pl = await fetch_async(
+            session, f"{URL_FOOTBALL}/fixtures/players?fixture={fid}", HEADERS_FB
+        )
+        for team_block in (res_pl or {}).get("response") or []:
+            tinfo = team_block.get("team") or {}
+            if int(tinfo.get("id") or 0) != int(team_id):
+                continue
+            for pl in team_block.get("players") or []:
+                pinfo = pl.get("player") or {}
+                pid = str(pinfo.get("id") or "")
+                if not pid:
+                    continue
+                pname = (pinfo.get("name") or pid).strip()
+                mins = 0
+                for st in pl.get("statistics") or []:
+                    g = st.get("games") or {}
+                    if g.get("minutes") is not None:
+                        mins = int(g["minutes"] or 0)
+                        break
+                if mins <= 0:
+                    continue
+                prev = weighted.get(pid)
+                if prev is None:
+                    weighted[pid] = [mins * w, pname]
+                else:
+                    prev[0] += mins * w
+                    if pname:
+                        prev[1] = pname
+
+    if len(weighted) < 8:
+        return []
+    ranked = sorted(weighted.items(), key=lambda kv: kv[1][0], reverse=True)
+    return [(pid, vals[1]) for pid, vals in ranked[:11]]
+
+
+async def _xi_type_players(
+    session, team_id, saison_correcte, ligue_id: int | None = None
+) -> list[tuple[str, str]]:
+    """
+    XI type = 11 joueurs les plus utilisés.
+    Si FOOT_XI_RECENT_N > 0 et ligue_id : minutes pondérées last-N (decay).
+    Sinon / fallback : minutes saison CHAMPIONNATS.
+    Cache (team_id, saison, ligue_id|0, mode).
+    """
+    use_recent = FOOT_XI_RECENT_N > 0 and ligue_id is not None
+    key = (int(team_id), int(saison_correcte), int(ligue_id or 0), "recent" if use_recent else "saison")
+    if key in _cache_xi_type:
+        return _cache_xi_type[key]
+
+    xi: list[tuple[str, str]] = []
+    if use_recent:
+        try:
+            xi = await _xi_type_players_recent(
+                session, team_id, saison_correcte, int(ligue_id)
+            )
+        except Exception:
+            xi = []
+    if len(xi) < 8:
+        try:
+            xi = await _xi_type_players_saison(session, team_id, saison_correcte)
+        except Exception:
+            xi = []
+
     _cache_xi_type[key] = xi
     return xi
 
 
-async def _xi_type_player_ids(session, team_id, saison_correcte) -> list[str]:
-    return [p[0] for p in await _xi_type_players(session, team_id, saison_correcte)]
+async def _xi_type_player_ids(
+    session, team_id, saison_correcte, ligue_id: int | None = None
+) -> list[str]:
+    return [p[0] for p in await _xi_type_players(session, team_id, saison_correcte, ligue_id)]
 
 
 async def construire_xi_probable(
-    session, fixture_id, team_id, saison_correcte
+    session, fixture_id, team_id, saison_correcte, ligue_id: int | None = None
 ) -> list[dict]:
     """XI type − blessés/suspendus connus. Liste [{id, name}, ...] (peut être < 11)."""
-    xi = await _xi_type_players(session, team_id, saison_correcte)
+    xi = await _xi_type_players(session, team_id, saison_correcte, ligue_id)
     if len(xi) < 8:
         return []
     injured = await _injury_player_ids(session, fixture_id, team_id)
@@ -2376,6 +2475,7 @@ async def enregistrer_xi_probable_audit(
     ligue_nom: str,
     kickoff_iso: str,
     saison_correcte: int,
+    ligue_id: int | None = None,
 ) -> None:
     """Persiste le XI probable à H-24 (une fois) pour comparaison ultérieure."""
     global _xi_audit_logue
@@ -2383,9 +2483,14 @@ async def enregistrer_xi_probable_audit(
         return
     if not _xi_audit_logue:
         _xi_audit_logue = True
+        mode = (
+            f"last-{FOOT_XI_RECENT_N} decay={FOOT_XI_RECENT_DECAY:g}"
+            if FOOT_XI_RECENT_N > 0
+            else "saison"
+        )
         log_info(
             f"📋 Audit XI : compare probable vs officiel à H≤{FOOT_XI_AUDIT_HEURES_MAX:g}h "
-            f"(Telegram avant KO ; tolérance {FOOT_XI_TOLERANCE})"
+            f"(Telegram avant KO ; tolérance {FOOT_XI_TOLERANCE} ; XI={mode})"
         )
 
     async with db_lock:
@@ -2397,7 +2502,7 @@ async def enregistrer_xi_probable_audit(
                 return
 
     probable = await construire_xi_probable(
-        session, fixture_id, team_id, saison_correcte
+        session, fixture_id, team_id, saison_correcte, ligue_id
     )
     if len(probable) < 8:
         return
@@ -2648,11 +2753,19 @@ async def _mins_prochain_xi_audit() -> float | None:
 
 
 async def evaluer_force_xi_probable(
-    session, fixture_id, team_id, saison_correcte, default_power=1.0,
+    session,
+    fixture_id,
+    team_id,
+    saison_correcte,
+    default_power=1.0,
+    ligue_id: int | None = None,
+    kickoff_dt=None,
 ) -> tuple[float, str, bool]:
     """
     Proxy « compo probable » à H-24 (API lineups absente) :
-    malus λ si des joueurs du XI type (minutes) sont dans /injuries.
+    malus λ si des joueurs du XI type (minutes récentes) sont dans /injuries.
+    Si FOOT_XI_MALUS_SKIP_ROTATION et calendrier congestionné → pas de malus blessures
+    (rotation probable ; le malus calendrier s'applique à part).
     Retourne (force, détail, ok) — ok=False si XI type indisponible → fallback blessures.
     """
     global _xi_probable_logue
@@ -2661,13 +2774,27 @@ async def evaluer_force_xi_probable(
 
     if not _xi_probable_logue:
         _xi_probable_logue = True
+        mode = (
+            f"last-{FOOT_XI_RECENT_N}×{FOOT_XI_RECENT_DECAY:g}"
+            if FOOT_XI_RECENT_N > 0
+            else "saison"
+        )
+        skip = "on" if FOOT_XI_MALUS_SKIP_ROTATION else "off"
         log_info(
             f"👥 XI probable H-24 : malus {FOOT_XI_MALUS_PAR_ABSENT:.0%}/titulaire "
             f"absent au-delà de {FOOT_XI_TOLERANCE} (cap {FOOT_XI_MALUS_MAX:.0%}) "
-            f"— live only (pas de BT lineups)"
+            f"| XI={mode} | skip-malus-rotation={skip} — live only"
         )
 
-    xi = await _xi_type_player_ids(session, team_id, saison_correcte)
+    # Skip malus blessures si rotation calendrier (coupe/congestion) — éviter double peine
+    if FOOT_XI_MALUS_SKIP_ROTATION and kickoff_dt is not None and ligue_id is not None:
+        past, future = await _calendrier_equipe_fenetre(session, team_id, kickoff_dt)
+        raisons = _raisons_fatigue_equipe(past, future, kickoff_dt, ligue_id)
+        if raisons:
+            tag = raisons[0]
+            return default_power, f"malus off (rotation: {tag})", True
+
+    xi = await _xi_type_player_ids(session, team_id, saison_correcte, ligue_id)
     if len(xi) < 8:
         return default_power, "", False
 
@@ -3035,7 +3162,9 @@ def _filtre_steam_ah_ok(steam: dict, ev_final: float, ev_lo: float) -> tuple[boo
     return True, ""
 
 
-async def evaluer_force_lineup(session, fixture_id, team_id, saison_correcte, default_power=1.0):
+async def evaluer_force_lineup(
+    session, fixture_id, team_id, saison_correcte, default_power=1.0, ligue_id: int | None = None
+):
     """Bouclier H-1 : Vérifie si les titulaires habituels sont bien sur le terrain."""
     try:
         url_lineup = f"{URL_FOOTBALL}/fixtures/lineups?fixture={fixture_id}&team={team_id}"
@@ -3045,7 +3174,7 @@ async def evaluer_force_lineup(session, fixture_id, team_id, saison_correcte, de
             return default_power
 
         current_starters = [str(player['player']['id']) for player in res_lineup['response'][0]['startXI']]
-        xi_type = await _xi_type_player_ids(session, team_id, saison_correcte)
+        xi_type = await _xi_type_player_ids(session, team_id, saison_correcte, ligue_id)
         if len(xi_type) < 8:
             return default_power
 
@@ -3123,10 +3252,12 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
     if FOOT_XI_AUDIT_ACTIF and not lineup_ok:
         ko_iso = dt_obj.astimezone(timezone.utc).isoformat() if dt_obj.tzinfo else dt_obj.replace(tzinfo=timezone.utc).isoformat()
         await enregistrer_xi_probable_audit(
-            session, id_m, id_d, n_d, n_e, "home", ligue["nom"], ko_iso, saison_correcte
+            session, id_m, id_d, n_d, n_e, "home", ligue["nom"], ko_iso, saison_correcte,
+            ligue_id=ligue["id"],
         )
         await enregistrer_xi_probable_audit(
-            session, id_m, id_e, n_e, n_d, "away", ligue["nom"], ko_iso, saison_correcte
+            session, id_m, id_e, n_e, n_d, "away", ligue["nom"], ko_iso, saison_correcte,
+            ligue_id=ligue["id"],
         )
 
     # ligue_avg_def : moyenne des buts encaissés par match selon le venue
@@ -3251,10 +3382,12 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
     note_xi = ""
     if FOOT_XI_PROBABLE_ACTIF:
         force_xi_d, det_d, ok_d = await evaluer_force_xi_probable(
-            session, id_m, id_d, saison_correcte
+            session, id_m, id_d, saison_correcte,
+            ligue_id=ligue["id"], kickoff_dt=dt_obj,
         )
         force_xi_e, det_e, ok_e = await evaluer_force_xi_probable(
-            session, id_m, id_e, saison_correcte
+            session, id_m, id_e, saison_correcte,
+            ligue_id=ligue["id"], kickoff_dt=dt_obj,
         )
         if det_d or det_e:
             parts = []
@@ -3308,8 +3441,12 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
     mat_lineup_drop = None
     alerte_lineup_text = ""
     if lineup_ok and hr <= 1.5:
-        force_lineup_d = await evaluer_force_lineup(session, id_m, id_d, saison_correcte)
-        force_lineup_e = await evaluer_force_lineup(session, id_m, id_e, saison_correcte)
+        force_lineup_d = await evaluer_force_lineup(
+            session, id_m, id_d, saison_correcte, ligue_id=ligue["id"]
+        )
+        force_lineup_e = await evaluer_force_lineup(
+            session, id_m, id_e, saison_correcte, ligue_id=ligue["id"]
+        )
 
         if force_lineup_d <= 0.90 or force_lineup_e <= 0.90:
             # Compo officielle = vérité : plus de proxy rotation calendrier
@@ -4694,10 +4831,16 @@ async def main_loop():
             f"{FOOT_AH_MAX_DESACCORD:.0%} (avant shrink ; totaux inchangés)"
         )
     if FOOT_XI_PROBABLE_ACTIF:
+        xi_mode = (
+            f"last-{FOOT_XI_RECENT_N} decay={FOOT_XI_RECENT_DECAY:g}"
+            if FOOT_XI_RECENT_N > 0
+            else "saison"
+        )
+        skip_rot = "on" if FOOT_XI_MALUS_SKIP_ROTATION else "off"
         log_info(
             f"👥 XI probable H-24 : −{FOOT_XI_MALUS_PAR_ABSENT:.0%}/titulaire "
             f"XI type absent (tolérance {FOOT_XI_TOLERANCE}, cap {FOOT_XI_MALUS_MAX:.0%}) "
-            f"— live only (BT N/A)"
+            f"| XI={xi_mode} | skip-malus-rotation={skip_rot} — live only (BT N/A)"
         )
     if FOOT_XI_ROTATION_ACTIF:
         log_info(
