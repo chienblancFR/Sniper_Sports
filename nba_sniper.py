@@ -236,8 +236,8 @@ NBA_CLV_HISTORIQUE_MINUTES = float(os.environ.get("NBA_CLV_HISTORIQUE_MINUTES", 
 # Cycle plus court (s) quand des paris EN ATTENTE ont tip dans ≤ cette fenêtre (h).
 NBA_CLV_POLL_PROCHE_TIP_H = float(os.environ.get("NBA_CLV_POLL_PROCHE_TIP_H", "3"))
 NBA_CLV_POLL_PROCHE_TIP_S = float(os.environ.get("NBA_CLV_POLL_PROCHE_TIP_S", "300"))
-# États « pré-tip » (gel CLV hors de ces états) — miroir NHL FUT/PRE.
-ETATS_MATCH_CLV_NBA = {"PRE", "FUT", "SCHEDULED"}
+# État pré-tip pour maj CLV (miroir NHL FUT/PRE → normalisé en PRE).
+ETATS_MATCH_CLV_NBA = frozenset({"PRE"})
 
 # Marchés actifs (ML=moneyline, SPREAD=handicap, TOTAL=total points).
 NBA_MARCHES_ACTIFS = {
@@ -2365,12 +2365,31 @@ def _edge_minimum_dynamique_nba(gp_moyen, marche=None):
     return base + NBA_EDGE_DYNAMIQUE_EXTRA * ramp
 
 
-def calculate_kelly_nba(true_prob, book_odds, bankroll, kelly_mult=1.0, gp_moyen=None, edge_min_override=None, marche=None):
-    """Kelly fractionnel + cap % bankroll — pattern `calculate_kelly` NHL
-    (sans les composantes gardiens, non applicables en NBA v1)."""
-    if book_odds is None or book_odds <= 1.0 or true_prob is None or true_prob <= 0.01 or true_prob >= 0.99:
+def calculate_kelly_nba(
+    true_prob, book_odds, bankroll, kelly_mult=1.0, gp_moyen=None,
+    edge_min_override=None, marche=None, p_lose=None,
+):
+    """Kelly fractionnel + cap % bankroll (pattern NHL).
+
+    ``p_lose`` : proba de perte hors push (spread/total). Si fourni, on
+    renormalise win/(win+lose) pour ne pas traiter le push comme une perte.
+    """
+    if book_odds is None or book_odds <= 1.0 or true_prob is None or true_prob <= 0.01:
         return None
-    edge = true_prob - (1.0 / book_odds)
+    if p_lose is not None:
+        try:
+            p_l = float(p_lose)
+        except (TypeError, ValueError):
+            return None
+        denom = true_prob + p_l
+        if denom <= 0.01:
+            return None
+        p_eff = true_prob / denom
+    else:
+        p_eff = true_prob
+    if p_eff >= 0.99:
+        return None
+    edge = p_eff - (1.0 / book_odds)
     edge_min = _edge_minimum_dynamique_nba(gp_moyen, marche=marche)
     if edge_min_override is not None:
         edge_min = max(edge_min, float(edge_min_override))
@@ -2378,7 +2397,7 @@ def calculate_kelly_nba(true_prob, book_odds, bankroll, kelly_mult=1.0, gp_moyen
         return None
     b = book_odds - 1.0
     fraction_kelly = NBA_KELLY_FRACTION * max(kelly_mult, 0.0)
-    safe_kelly = ((b * true_prob - (1.0 - true_prob)) / b) * fraction_kelly
+    safe_kelly = ((b * p_eff - (1.0 - p_eff)) / b) * fraction_kelly
     mise_brute = bankroll * safe_kelly
     if NBA_MISE_MAX_PCT > 0:
         mise = round(min(mise_brute, bankroll * (NBA_MISE_MAX_PCT / 100.0)), 2)
@@ -2417,34 +2436,26 @@ def _construire_candidats_pari_nba(m, probas, cotes_match, bankroll, gp_moyen=No
             probs_ligne = probas.get("spread", {}).get(ligne)
             if not probs_ligne:
                 continue
+            p_h, p_a = probs_ligne["domicile"], probs_ligne["exterieur"]
             if "home" in prix:
-                inv = calculate_kelly_nba(probs_ligne["domicile"], prix["home"], marche="SPREAD", **kelly_kw)
-                _ajouter(
-                    "SPREAD", f"{m['home']} {ligne:+g}", inv, prix["home"],
-                    round(1 / max(probs_ligne["domicile"], 0.001), 2),
-                )
+                inv = calculate_kelly_nba(p_h, prix["home"], marche="SPREAD", p_lose=p_a, **kelly_kw)
+                _ajouter("SPREAD", f"{m['home']} {ligne:+g}", inv, prix["home"], round(1 / max(p_h, 0.001), 2))
             if "away" in prix:
-                inv = calculate_kelly_nba(probs_ligne["exterieur"], prix["away"], marche="SPREAD", **kelly_kw)
-                _ajouter(
-                    "SPREAD", f"{m['away']} {-ligne:+g}", inv, prix["away"],
-                    round(1 / max(probs_ligne["exterieur"], 0.001), 2),
-                )
+                inv = calculate_kelly_nba(p_a, prix["away"], marche="SPREAD", p_lose=p_h, **kelly_kw)
+                _ajouter("SPREAD", f"{m['away']} {-ligne:+g}", inv, prix["away"], round(1 / max(p_a, 0.001), 2))
 
     if "TOTAL" in NBA_MARCHES_ACTIFS:
         for ligne, prix in cotes_match.get("totals", {}).items():
             probs_ligne = probas.get("total", {}).get(ligne)
             if not probs_ligne:
                 continue
+            p_o, p_u = probs_ligne["over"], probs_ligne["under"]
             if "over" in prix:
-                inv = calculate_kelly_nba(probs_ligne["over"], prix["over"], marche="TOTAL", **kelly_kw)
-                _ajouter(
-                    "TOTAL", f"OVER {ligne:g}", inv, prix["over"], round(1 / max(probs_ligne["over"], 0.001), 2),
-                )
+                inv = calculate_kelly_nba(p_o, prix["over"], marche="TOTAL", p_lose=p_u, **kelly_kw)
+                _ajouter("TOTAL", f"OVER {ligne:g}", inv, prix["over"], round(1 / max(p_o, 0.001), 2))
             if "under" in prix:
-                inv = calculate_kelly_nba(probs_ligne["under"], prix["under"], marche="TOTAL", **kelly_kw)
-                _ajouter(
-                    "TOTAL", f"UNDER {ligne:g}", inv, prix["under"], round(1 / max(probs_ligne["under"], 0.001), 2),
-                )
+                inv = calculate_kelly_nba(p_u, prix["under"], marche="TOTAL", p_lose=p_o, **kelly_kw)
+                _ajouter("TOTAL", f"UNDER {ligne:g}", inv, prix["under"], round(1 / max(p_u, 0.001), 2))
 
     return candidats
 
@@ -2527,26 +2538,6 @@ def _acquerir_verrou_instance_nba():
         return False
 
 
-def match_deja_notifie_nba(id_match):
-    if id_match in _marches_reserves_cycle_nba:
-        return True
-    if not os.path.exists(FICHIER_MEMOIRE_NBA):
-        return False
-    with open(FICHIER_MEMOIRE_NBA, "r", encoding="utf-8") as f:
-        return id_match in f.read().splitlines()
-
-
-def enregistrer_notification_nba(id_match):
-    _marches_reserves_cycle_nba.add(id_match)
-    with open(FICHIER_MEMOIRE_NBA, "a", encoding="utf-8") as f:
-        f.write(id_match + "\n")
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-
-
 def _marche_depuis_type_pari_nba(type_pari):
     tp = str(type_pari or "").strip().upper()
     if tp.startswith("VICTOIRE"):
@@ -2554,31 +2545,6 @@ def _marche_depuis_type_pari_nba(type_pari):
     if tp.startswith("OVER") or tp.startswith("UNDER"):
         return "TOTAL"
     return "SPREAD"
-
-
-def marche_deja_joue_nba(game_id, marche):
-    """True si ce marché a déjà été pris pour ce match (mémoire ou journal).
-
-    Empêche de rejouer UNDER 239 après UNDER 237 quand la ligne bouge.
-    """
-    cle = _cle_dedup_marche_nba(game_id, marche)
-    if match_deja_notifie_nba(cle):
-        return True
-    if not os.path.isfile(FICHIER_JOURNAL_NBA):
-        return False
-    prefix = f"{game_id}|"
-    marche_u = (marche or "").upper()
-    try:
-        with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                idm = str(row.get("ID_Match") or "")
-                if not idm.startswith(prefix):
-                    continue
-                if _marche_depuis_type_pari_nba(row.get("Pari") or idm.split("|", 1)[-1]) == marche_u:
-                    return True
-    except OSError:
-        return False
-    return False
 
 
 def _compter_marche_journal_nba(game_id, marche) -> int:
@@ -2624,30 +2590,55 @@ def reserver_marche_nba(game_id, marche) -> bool:
     return True
 
 
+def _lire_journal_nba():
+    if not os.path.isfile(FICHIER_JOURNAL_NBA):
+        return []
+    with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def _ecrire_journal_nba(rows, publier=True):
+    """Écriture atomique (tmp + replace) — évite CSV tronqué si crash mid-write."""
+    path = FICHIER_JOURNAL_NBA
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=JOURNAL_COLONNES_NBA, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        os.replace(tmp, path)
+    finally:
+        if os.path.isfile(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if publier:
+        publier_journal_dashboard_nba()
+
+
 def _dedupliquer_journal_nba():
     """Supprime les doublons exacts (même ID_Match) et 2ᵉ+ pari du même marché."""
-    if not os.path.isfile(FICHIER_JOURNAL_NBA):
+    rows = _lire_journal_nba()
+    if not rows:
         return
-    rows, kept_id, kept_marche, n_drop = [], set(), set(), 0
-    with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            idm = str(row.get("ID_Match") or "")
-            gid = idm.split("|", 1)[0]
-            marche = _marche_depuis_type_pari_nba(row.get("Pari") or (idm.split("|", 1)[-1] if "|" in idm else ""))
-            cle_m = _cle_dedup_marche_nba(gid, marche)
-            if idm in kept_id or cle_m in kept_marche:
-                n_drop += 1
-                continue
-            kept_id.add(idm)
-            kept_marche.add(cle_m)
-            rows.append(row)
+    kept_id, kept_marche, out, n_drop = set(), set(), [], 0
+    for row in rows:
+        idm = str(row.get("ID_Match") or "")
+        gid = idm.split("|", 1)[0]
+        marche = _marche_depuis_type_pari_nba(row.get("Pari") or (idm.split("|", 1)[-1] if "|" in idm else ""))
+        cle_m = _cle_dedup_marche_nba(gid, marche)
+        if idm in kept_id or cle_m in kept_marche:
+            n_drop += 1
+            continue
+        kept_id.add(idm)
+        kept_marche.add(cle_m)
+        out.append(row)
     if n_drop <= 0:
         return
-    with open(FICHIER_JOURNAL_NBA, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=JOURNAL_COLONNES_NBA, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-    publier_journal_dashboard_nba()
+    _ecrire_journal_nba(out)
     log_nba(f"🧹 Journal dédupliqué — {n_drop} ligne(s) en double retirée(s)")
 
 
@@ -2756,12 +2747,9 @@ def enregistrer_transaction_nba(
         "Absences": absences or "",
         "CLV_OK": "NON",
     }
-    with open(FICHIER_JOURNAL_NBA, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=JOURNAL_COLONNES_NBA, extrasaction="ignore")
-        if not fichier_existe:
-            writer.writeheader()
-        writer.writerow(row)
-    publier_journal_dashboard_nba()
+    rows = _lire_journal_nba() if fichier_existe else []
+    rows.append(row)
+    _ecrire_journal_nba(rows)
 
 
 def envoyer_alerte_systeme_nba(message):
@@ -2943,12 +2931,10 @@ def _extraire_cote_clv_nba(home, away, type_pari, cote_actuelle, odds_cache=None
     """Cote Pinnacle (prise ou clôture) pour un pari — parsing du libellé `Pari`.
 
     Matching spread/total : ligne exacte d'abord, sinon plus proche dans
-    `NBA_CLV_LIGNE_TOLERANCE` (mesure CLV quand la ligne a bougé).
-
-    Si `retourner_meta=True` : ``(cote_str_ou_fallback, meta)`` avec
-    ``meta = {"exact": bool, "ligne_prise": float|None, "ligne_cloture": float|None}``.
+    `NBA_CLV_LIGNE_TOLERANCE`. Meta ``trouve=False`` si pas de prix résolu
+    (ne pas marquer CLV_OK sur un fallback = cote actuelle).
     """
-    meta = {"exact": False, "ligne_prise": None, "ligne_cloture": None}
+    meta = {"exact": False, "ligne_prise": None, "ligne_cloture": None, "trouve": False}
     cotes = get_odds_for_match_nba(home, away, odds_cache)
     if not cotes:
         return (cote_actuelle, meta) if retourner_meta else cote_actuelle
@@ -2960,6 +2946,7 @@ def _extraire_cote_clv_nba(home, away, type_pari, cote_actuelle, odds_cache=None
         meta["exact"] = bool(exact)
         meta["ligne_prise"] = ligne_prise
         meta["ligne_cloture"] = ligne_cloture
+        meta["trouve"] = prix is not None
         out = str(prix) if prix is not None else cote_actuelle
         return (out, meta) if retourner_meta else out
 
@@ -3079,18 +3066,14 @@ def _etat_depuis_espn_nba(home, away, date_utc=None) -> str | None:
     ev = _trouver_event_espn(home, away, date_utc=date_utc)
     if not ev:
         return None
-    st = (ev.get("status") or {})
-    typ = st.get("type") or {}
-    name = str(typ.get("name") or typ.get("state") or "").upper()
-    state = str(typ.get("state") or st.get("state") or "").lower()
-    if typ.get("completed") or name in ("STATUS_FINAL", "STATUS_FULL_TIME") or state == "post":
+    typ = ((ev.get("status") or {}).get("type") or {})
+    name = str(typ.get("name") or "").upper()
+    state = str(typ.get("state") or "").lower()
+    if typ.get("completed") or state == "post" or "FINAL" in name:
         return "OFF"
-    if name in (
-        "STATUS_IN_PROGRESS", "STATUS_HALFTIME", "STATUS_END_PERIOD",
-        "STATUS_END_OF_PERIOD", "STATUS_OVERTIME",
-    ) or state == "in":
+    if state == "in" or any(k in name for k in ("IN_PROGRESS", "HALFTIME", "PERIOD", "OVERTIME")):
         return "LIVE"
-    if name in ("STATUS_SCHEDULED", "STATUS_PREGAME", "STATUS_DELAYED") or state == "pre":
+    if state == "pre" or any(k in name for k in ("SCHEDULED", "PREGAME", "DELAYED")):
         return "PRE"
     return None
 
@@ -3130,41 +3113,37 @@ def _etat_match_nba(game_id=None, home=None, away=None, date_utc=None, etats_ind
     return None
 
 
-def _tip_utc_match_nba(home, away, odds_cache=None, tip_hint=None):
-    """Tip-off UTC depuis Odds cache (commence_time) ou hint ISO."""
+def _tip_utc_match_nba(home, away, odds_cache=None):
+    """Tip-off UTC depuis Odds cache (commence_time) — jamais la Date journal."""
     cotes = get_odds_for_match_nba(home, away, odds_cache) if home and away else None
-    tip_raw = (
-        (cotes or {}).get("commence_time")
-        or (cotes or {}).get("date_utc")
-        or tip_hint
-    )
+    tip_raw = (cotes or {}).get("commence_time") or (cotes or {}).get("date_utc")
     return _parse_utc_nba(tip_raw) if tip_raw else None
 
 
-def _match_deja_tippe_nba(home, away, odds_cache=None, maintenant=None, tip_hint=None):
+def _match_deja_tippe_nba(home, away, odds_cache=None, maintenant=None, tip_utc=None):
     """True si tip-off déjà passé (horloge) — repli si état scoreboard inconnu."""
     maintenant = maintenant or datetime.now(timezone.utc)
-    tip = _tip_utc_match_nba(home, away, odds_cache, tip_hint=tip_hint)
-    if tip is None:
-        return False
-    return maintenant >= tip
+    tip = tip_utc or _tip_utc_match_nba(home, away, odds_cache)
+    return tip is not None and maintenant >= tip
 
 
 def _match_clv_fige_nba(
     home, away, game_id=None, odds_cache=None, maintenant=None,
-    tip_hint=None, etats_index=None,
+    tip_utc=None, etats_index=None,
 ) -> bool:
     """True → ne plus mettre à jour Cote_CLV (match commencé / fini).
 
-    Priorité comme NHL : état officiel PRE uniquement ; horloge tip en secours.
+    Priorité NHL : état officiel ; horloge tip réelle en secours (pas Date prise).
+    Sans tip ni état → False (on continue à tracker).
     """
+    tip_iso = tip_utc.isoformat() if isinstance(tip_utc, datetime) else tip_utc
     etat = _etat_match_nba(
-        game_id=game_id, home=home, away=away, date_utc=tip_hint, etats_index=etats_index,
+        game_id=game_id, home=home, away=away, date_utc=tip_iso, etats_index=etats_index,
     )
     if etat:
         return etat not in ETATS_MATCH_CLV_NBA
     return _match_deja_tippe_nba(
-        home, away, odds_cache=odds_cache, maintenant=maintenant, tip_hint=tip_hint,
+        home, away, odds_cache=odds_cache, maintenant=maintenant, tip_utc=tip_utc,
     )
 
 
@@ -3237,7 +3216,11 @@ def _tip_candidats_depuis_slug_nba(game_id, date_hint=None):
 
 
 def _tip_utc_pour_row_nba(row, odds_cache=None):
-    """Meilleure estimation tip : odds live → schedule → ESPN → heuristique slug."""
+    """Meilleure estimation tip : odds → schedule → ESPN → heuristique slug.
+
+    ``Date`` journal = heure de prise — utilisée seulement comme jour calendaire
+    (filtre schedule / ESPN), jamais comme tip-off.
+    """
     dom, ext = row.get("Domicile"), row.get("Exterieur")
     tip = _tip_utc_match_nba(dom, ext, odds_cache)
     if tip:
@@ -3247,7 +3230,6 @@ def _tip_utc_pour_row_nba(row, odds_cache=None):
     )
     if tip:
         return tip
-    # ESPN event date (présaison souvent absente du schedule nba_api)
     try:
         ev = _trouver_event_espn(dom, ext, date_utc=row.get("Date"))
         if ev:
@@ -3256,8 +3238,12 @@ def _tip_utc_pour_row_nba(row, odds_cache=None):
                 return tip
     except Exception:
         pass
-    cands = _tip_candidats_depuis_slug_nba(row.get("ID_Match"), row.get("Date"))
-    return cands[0] if cands else None
+    # Heuristique slug : ne pas prendre cands[0] aveuglément — seulement si slug YYYYMMDD_
+    gid = str(row.get("ID_Match") or "")
+    if re.match(r"^\d{8}_", gid):
+        cands = _tip_candidats_depuis_slug_nba(gid, row.get("Date"))
+        return cands[0] if cands else None
+    return None
 
 
 def _fetch_cotes_historiques_tip_nba(home, away, tip_utc, tip_alternatifs=None):
@@ -3331,12 +3317,13 @@ def _appliquer_cloture_historique_nba(row, odds_hist=None, tip_utc=None):
         )
         return False
     cache = {(dom, ext): odds_hist}
-    nv = _extraire_cote_clv_nba(dom, ext, typ, row.get("Cote_CLV"), cache)
+    nv, meta = _extraire_cote_clv_nba(dom, ext, typ, row.get("Cote_CLV"), cache, retourner_meta=True)
+    if not meta.get("trouve"):
+        return False
     try:
         nv_f = float(nv)
     except (TypeError, ValueError):
         return False
-    # Historique tip−5 : tolérance large (présaison) mais toujours filtrée ML/cohérence
     if not _cote_clv_plausible_nba(row.get("Cote_Prise"), nv_f, max_dev_rel=0.85, type_pari=typ):
         log_nba(
             f"⚠️ CLV historique écart extrême {ext}@{dom} {typ} : "
@@ -3351,11 +3338,11 @@ def _appliquer_cloture_historique_nba(row, odds_hist=None, tip_utc=None):
 
 def _backfill_clv_historique_nba(max_matchs=40):
     """Rattrape les paris déjà joués sans close (CLV_OK vide / prise=clv)."""
-    if not os.path.isfile(FICHIER_JOURNAL_NBA) or not NBA_CLV_HISTORIQUE_ACTIF:
+    if not NBA_CLV_HISTORIQUE_ACTIF:
         return
-    rows = []
-    with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+    rows = _lire_journal_nba()
+    if not rows:
+        return
     hist_cache: dict[tuple, dict | None] = {}
     n_ok, n_try = 0, 0
     for row in rows:
@@ -3378,11 +3365,7 @@ def _backfill_clv_historique_nba(max_matchs=40):
         if _appliquer_cloture_historique_nba(row, odds_hist=hist_cache.get(cle)):
             n_ok += 1
     if n_ok:
-        with open(FICHIER_JOURNAL_NBA, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=JOURNAL_COLONNES_NBA, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
-        publier_journal_dashboard_nba()
+        _ecrire_journal_nba(rows)
         log_nba(f"📊 Backfill CLV historique — {n_ok}/{n_try} ligne(s) mises à jour")
     elif n_try:
         log_nba(
@@ -3391,107 +3374,102 @@ def _backfill_clv_historique_nba(max_matchs=40):
         )
 
 
-def _reparer_clv_aberrants_nba():
-    """Remet Cote_CLV = Cote_Prise si l'écart est absurde (CLV live post-tip) — pattern NHL."""
-    if not os.path.exists(FICHIER_JOURNAL_NBA):
+def _reparer_clv_aberrants_nba(odds_cache=None, etats_index=None):
+    """Reset Cote_CLV aberrante uniquement si match déjà figé (LIVE/OFF / tip passé).
+
+    Évite d'effacer un vrai steam pré-tip > seuil ML (ex. 22 %).
+    """
+    rows = _lire_journal_nba()
+    if not rows:
         return
-    rows, modifie, n = [], False, 0
-    with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            prise, clv = row.get("Cote_Prise"), row.get("Cote_CLV")
-            typ = row.get("Pari")
-            if prise and clv and not _cote_clv_plausible_nba(prise, clv, type_pari=typ):
-                row["Cote_CLV"] = prise
-                row["CLV_OK"] = "NON"
-                modifie = True
-                n += 1
-            rows.append(row)
-    if modifie:
-        with open(FICHIER_JOURNAL_NBA, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=JOURNAL_COLONNES_NBA, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
-        publier_journal_dashboard_nba()
+    etats_index = etats_index or _index_etats_scoreboard_nba()
+    maintenant = datetime.now(timezone.utc)
+    n = 0
+    for row in rows:
+        prise, clv, typ = row.get("Cote_Prise"), row.get("Cote_CLV"), row.get("Pari")
+        if not (prise and clv) or _cote_clv_plausible_nba(prise, clv, type_pari=typ):
+            continue
+        tip = _tip_utc_pour_row_nba(row, odds_cache)
+        if not _match_clv_fige_nba(
+            row.get("Domicile"), row.get("Exterieur"),
+            game_id=str(row.get("ID_Match") or "").split("|")[0],
+            odds_cache=odds_cache, maintenant=maintenant, tip_utc=tip,
+            etats_index=etats_index,
+        ):
+            continue
+        row["Cote_CLV"], row["CLV_OK"] = prise, "NON"
+        n += 1
+    if n:
+        _ecrire_journal_nba(rows)
         log_nba(
-            f"🛠️ CLV réparé — {n} ligne(s) avec Cote_CLV aberrante "
-            f"(écart > seuil vs prise, ML≤{NBA_CLV_MAX_DEV_REL_ML:.0%}) → reset à Cote_Prise"
+            f"🛠️ CLV réparé — {n} ligne(s) aberrante(s) post-tip "
+            f"(ML≤{NBA_CLV_MAX_DEV_REL_ML:.0%}) → reset à Cote_Prise"
         )
 
 
-def traquer_et_actualiser_clv_nba():
-    """Met à jour Cote_CLV uniquement en pré-match (PRE) — modèle NHL.
-
-    Gel dès LIVE/OFF (scoreboard nba.com / ESPN) ; horloge tip en secours.
-    Close = dernier poll Pinnacle pré-tip plausible (+ cohérence ML↔spread).
-    """
-    if not os.path.exists(FICHIER_JOURNAL_NBA):
+def traquer_et_actualiser_clv_nba(odds_cache=None, etats_index=None):
+    """Met à jour Cote_CLV uniquement en pré-match (PRE) — modèle NHL."""
+    rows = _lire_journal_nba()
+    if not rows:
         return
-    odds_cache = fetch_all_pinnacle_odds_nba()
-    etats_index = _index_etats_scoreboard_nba()
-    rows, maj = [], False
-    n_upd = n_fige = n_no_odds = n_skip_plaus = n_skip_coh = 0
+    odds_cache = odds_cache if odds_cache is not None else fetch_all_pinnacle_odds_nba()
+    etats_index = etats_index if etats_index is not None else _index_etats_scoreboard_nba()
+    maj = False
+    n_upd = n_fige = n_miss = n_skip_plaus = n_skip_coh = 0
     maintenant = datetime.now(timezone.utc)
-    with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            if row.get("Statut") == "EN ATTENTE":
-                dom, ext, type_pari = row.get("Domicile"), row.get("Exterieur"), row.get("Pari")
-                game_id = str(row.get("ID_Match") or "").split("|")[0]
-                if _match_clv_fige_nba(
-                    dom, ext, game_id=game_id, odds_cache=odds_cache,
-                    maintenant=maintenant, tip_hint=row.get("Date"),
-                    etats_index=etats_index,
-                ):
-                    n_fige += 1
-                    rows.append(row)
-                    continue
-                cotes = get_odds_for_match_nba(dom, ext, odds_cache)
-                if not cotes:
-                    n_no_odds += 1
-                    rows.append(row)
-                    continue
-                nv_cote = _extraire_cote_clv_nba(dom, ext, type_pari, row.get("Cote_CLV"), odds_cache)
-                plausible = _cote_clv_plausible_nba(
-                    row.get("Cote_Prise"), nv_cote, type_pari=type_pari,
+    for row in rows:
+        if row.get("Statut") != "EN ATTENTE":
+            continue
+        dom, ext, type_pari = row.get("Domicile"), row.get("Exterieur"), row.get("Pari")
+        tip = _tip_utc_pour_row_nba(row, odds_cache)
+        if _match_clv_fige_nba(
+            dom, ext, game_id=str(row.get("ID_Match") or "").split("|")[0],
+            odds_cache=odds_cache, maintenant=maintenant, tip_utc=tip,
+            etats_index=etats_index,
+        ):
+            n_fige += 1
+            continue
+        cotes = get_odds_for_match_nba(dom, ext, odds_cache)
+        if not cotes:
+            n_miss += 1
+            continue
+        nv_cote, meta = _extraire_cote_clv_nba(
+            dom, ext, type_pari, row.get("Cote_CLV"), odds_cache, retourner_meta=True,
+        )
+        if not meta.get("trouve"):
+            n_miss += 1
+            continue
+        plausible = _cote_clv_plausible_nba(row.get("Cote_Prise"), nv_cote, type_pari=type_pari)
+        coherent = _ml_coherent_avec_spread_nba(cotes, type_pari, dom, ext)
+        if not coherent:
+            if nv_cote != row.get("Cote_CLV"):
+                n_skip_coh += 1
+                log_nba(
+                    f"⚠️ CLV ignoré (ML↔spread incohérent) {ext}@{dom} {type_pari} : "
+                    f"prise {row.get('Cote_Prise')} → {nv_cote}",
+                    level="warning",
                 )
-                coherent = _ml_coherent_avec_spread_nba(cotes, type_pari, dom, ext)
-                if nv_cote != row.get("Cote_CLV") and plausible and coherent:
-                    row["Cote_CLV"] = nv_cote
-                    row["CLV_OK"] = "OUI"
-                    maj = True
-                    n_upd += 1
-                elif (
-                    nv_cote == row.get("Cote_CLV")
-                    and str(row.get("CLV_OK") or "").upper() != "OUI"
-                    and coherent
-                ):
-                    # Cote inchangée mais snapshot pré-tip vu → close connue (plat)
-                    row["CLV_OK"] = "OUI"
-                    maj = True
-                    n_upd += 1
-                elif nv_cote != row.get("Cote_CLV") and not coherent:
-                    n_skip_coh += 1
-                    log_nba(
-                        f"⚠️ CLV ignoré (ML↔spread incohérent) {ext}@{dom} {type_pari} : "
-                        f"prise {row.get('Cote_Prise')} → {nv_cote}",
-                        level="warning",
-                    )
-                elif nv_cote != row.get("Cote_CLV") and not plausible:
-                    n_skip_plaus += 1
-                    log_nba(
-                        f"⚠️ CLV ignoré (écart trop fort) {ext}@{dom} {type_pari} : "
-                        f"prise {row.get('Cote_Prise')} → {nv_cote}",
-                        level="warning",
-                    )
-            rows.append(row)
+            continue
+        if nv_cote != row.get("Cote_CLV"):
+            if not plausible:
+                n_skip_plaus += 1
+                log_nba(
+                    f"⚠️ CLV ignoré (écart trop fort) {ext}@{dom} {type_pari} : "
+                    f"prise {row.get('Cote_Prise')} → {nv_cote}",
+                    level="warning",
+                )
+                continue
+            row["Cote_CLV"] = nv_cote
+        elif str(row.get("CLV_OK") or "").upper() == "OUI":
+            continue
+        row["CLV_OK"] = "OUI"
+        maj = True
+        n_upd += 1
     if maj:
-        with open(FICHIER_JOURNAL_NBA, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=JOURNAL_COLONNES_NBA, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
-        publier_journal_dashboard_nba()
-    if n_upd or n_fige or n_no_odds or n_skip_plaus or n_skip_coh:
+        _ecrire_journal_nba(rows)
+    if n_upd or n_fige or n_miss or n_skip_plaus or n_skip_coh:
         log_nba(
-            f"📈 CLV cycle — maj={n_upd} | figé={n_fige} | sans cotes={n_no_odds} | "
+            f"📈 CLV cycle — maj={n_upd} | figé={n_fige} | miss={n_miss} | "
             f"écart rejeté={n_skip_plaus} | incohérent={n_skip_coh}"
         )
 
@@ -3649,34 +3627,35 @@ def get_match_result_nba(game_id, home=None, away=None, date_utc=None):
 
 
 def regler_pari_nba(pari, home, away, score_home, score_away):
-    """Règle un pari (libellé `Pari` du journal) selon le score final — pure
-    fonction réutilisée par le bot live (`lancer_la_balayeuse_nba`) ET le
-    backtest (`backtest_nba.py`), garantissant la parité de règlement.
+    """Règle un pari (libellé `Pari`) → ``(gagne, push)`` — parité backtest."""
+    pari_s, pari_u = str(pari), str(pari).upper()
+    if pari_u.startswith("VICTOIRE"):
+        cible = pari_u.replace("VICTOIRE", "", 1).strip()
+        if cible == str(home or "").upper():
+            return score_home > score_away, False
+        if cible == str(away or "").upper():
+            return score_away > score_home, False
+        return False, False
 
-    Retourne ``(gagne: bool, push: bool)``.
-    """
-    pari_upper = str(pari).upper()
-    if pari_upper.startswith("VICTOIRE"):
-        gagne = (score_home > score_away and home in pari) or (score_away > score_home and away in pari)
-        return gagne, False
-
-    if pari_upper.startswith("OVER") or pari_upper.startswith("UNDER"):
-        m = re.search(r"[-+]?\d+\.?\d*", pari)
-        cut = float(m.group()) if m else None
-        total_pts = score_home + score_away
-        if cut is None:
+    if pari_u.startswith("OVER") or pari_u.startswith("UNDER"):
+        m = re.search(r"[-+]?\d+\.?\d*", pari_s)
+        if not m:
             return False, False
+        cut, total_pts = float(m.group()), score_home + score_away
         if total_pts == cut:
             return False, True
-        if pari_upper.startswith("OVER"):
-            return total_pts > cut, False
-        return total_pts < cut, False
+        return (total_pts > cut, False) if pari_u.startswith("OVER") else (total_pts < cut, False)
 
-    m = re.search(r"[-+]\d+\.?\d*$", pari)
-    ligne = float(m.group()) if m else None
-    if ligne is None:
+    m = re.search(r"[-+]\d+\.?\d*$", pari_s)
+    if not m:
         return False, False
-    marge = (score_home - score_away) if home in pari else (score_away - score_home)
+    ligne = float(m.group())
+    if str(home) in pari_s:
+        marge = score_home - score_away
+    elif str(away) in pari_s:
+        marge = score_away - score_home
+    else:
+        return False, False
     couverture = marge + ligne
     if couverture == 0:
         return False, True
@@ -3684,64 +3663,49 @@ def regler_pari_nba(pari, home, away, score_home, score_away):
 
 
 def lancer_la_balayeuse_nba():
-    """Règle les paris `EN ATTENTE` dont le match est terminé (ML/SPREAD/TOTAL,
-    avec gestion du push) — pattern `lancer_la_balayeuse` NHL."""
-    if not os.path.exists(FICHIER_JOURNAL_NBA):
+    """Règle les paris `EN ATTENTE` terminés (ML/SPREAD/TOTAL + push) — pattern NHL."""
+    rows = _lire_journal_nba()
+    if not rows:
         return
-    rows, modifie = [], False
-    # Cache historique 1 fetch / match (plusieurs paris même tip)
     hist_cache: dict[tuple, dict | None] = {}
-    n_clv_hist = 0
-    with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            if row.get("Statut") != "EN ATTENTE":
-                rows.append(row)
-                continue
-            game_id = str(row["ID_Match"]).split("|")[0]
-            ext, dom = row.get("Exterieur"), row.get("Domicile")
-            date_hint = row.get("Date")
-            try:
-                res = get_match_result_nba(game_id, home=dom, away=ext, date_utc=date_hint)
-            except Exception as e:
-                log_nba(
-                    f"⚠️ Balayeuse NBA {ext}@{dom} ({game_id}) : {type(e).__name__}: {e}",
-                    level="warning",
+    modifie, n_clv_hist = False, 0
+    for row in rows:
+        if row.get("Statut") != "EN ATTENTE":
+            continue
+        game_id = str(row["ID_Match"]).split("|")[0]
+        ext, dom = row.get("Exterieur"), row.get("Domicile")
+        tip = _tip_utc_pour_row_nba(row)
+        tip_iso = tip.isoformat() if tip else row.get("Date")
+        try:
+            res = get_match_result_nba(game_id, home=dom, away=ext, date_utc=tip_iso)
+        except Exception as e:
+            log_nba(
+                f"⚠️ Balayeuse NBA {ext}@{dom} ({game_id}) : {type(e).__name__}: {e}",
+                level="warning",
+            )
+            continue
+        if not res:
+            continue
+        if _clv_non_trackee(row):
+            cle_h = (dom, ext, str(game_id)[:8])
+            if cle_h not in hist_cache:
+                alts = _tip_candidats_depuis_slug_nba(game_id, tip_iso)
+                hist_cache[cle_h] = _fetch_cotes_historiques_tip_nba(
+                    dom, ext, tip, tip_alternatifs=alts,
                 )
-                rows.append(row)
-                continue
-            if not res:
-                rows.append(row)
-                continue
-            # Historique tip−N = secours seulement (jamais tracké en pré-tip) — modèle NHL
-            if _clv_non_trackee(row):
-                cle_h = (dom, ext, str(game_id)[:8])
-                if cle_h not in hist_cache:
-                    tip = _tip_utc_pour_row_nba(row)
-                    alts = _tip_candidats_depuis_slug_nba(game_id, date_hint)
-                    hist_cache[cle_h] = _fetch_cotes_historiques_tip_nba(
-                        dom, ext, tip, tip_alternatifs=alts,
-                    )
-                if _appliquer_cloture_historique_nba(row, odds_hist=hist_cache.get(cle_h)):
-                    n_clv_hist += 1
-            modifie = True
-            score_ext, score_dom = res
-            pari = row["Pari"]
-            mise, cote_book = float(row["Mise_€"]), float(row["Cote_Prise"])
-            gagne, push = regler_pari_nba(pari, dom, ext, score_dom, score_ext)
-
-            if push:
-                row["Statut"] = "PUSH"
-                row["P&L"] = "0.00"
-            else:
-                row["Statut"] = "GAGNÉ" if gagne else "PERDU"
-                row["P&L"] = f"{round(mise * (cote_book - 1), 2) if gagne else -mise}"
-            rows.append(row)
+            if _appliquer_cloture_historique_nba(row, odds_hist=hist_cache.get(cle_h)):
+                n_clv_hist += 1
+        score_ext, score_dom = res
+        mise, cote_book = float(row["Mise_€"]), float(row["Cote_Prise"])
+        gagne, push = regler_pari_nba(row["Pari"], dom, ext, score_dom, score_ext)
+        if push:
+            row["Statut"], row["P&L"] = "PUSH", "0.00"
+        else:
+            row["Statut"] = "GAGNÉ" if gagne else "PERDU"
+            row["P&L"] = f"{round(mise * (cote_book - 1), 2) if gagne else -mise}"
+        modifie = True
     if modifie:
-        with open(FICHIER_JOURNAL_NBA, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=JOURNAL_COLONNES_NBA, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
-        publier_journal_dashboard_nba()
+        _ecrire_journal_nba(rows)
         if n_clv_hist:
             log_nba(f"📊 CLV historique appliqué au règlement — {n_clv_hist} ligne(s)")
 
@@ -3770,20 +3734,21 @@ def _parse_utc_nba(date_str):
 
 
 def _filtrer_matchs_fenetre_scan(matchs, maintenant=None):
-    """Garde les matchs non-final dans la fenêtre ``NBA_SCAN_HEURES_AVANCE``."""
+    """Garde les matchs PRE dans ``NBA_SCAN_HEURES_AVANCE`` (pas de paris post-tip)."""
     maintenant = maintenant or datetime.now(timezone.utc)
     eligibles = []
     for m in matchs or []:
-        if "final" in str(m.get("statut", "")).strip().lower():
-            continue
-        date_utc = _parse_utc_nba(m.get("date_utc"))
-        if date_utc and (date_utc - maintenant).total_seconds() / 3600.0 > NBA_SCAN_HEURES_AVANCE:
-            continue
-        # Tip trop loin dans le passé (> 6 h) sans statut utile → ignorer
-        if date_utc and (maintenant - date_utc).total_seconds() / 3600.0 > 6.0:
-            continue
         if not m.get("domicile") or not m.get("exterieur"):
             continue
+        etat = _normaliser_etat_scoreboard_nba(m.get("game_status"), m.get("statut"))
+        if etat in ("LIVE", "OFF"):
+            continue
+        date_utc = _parse_utc_nba(m.get("date_utc"))
+        if date_utc:
+            if maintenant >= date_utc:
+                continue  # tip passé — plus de nouveaux paris
+            if (date_utc - maintenant).total_seconds() / 3600.0 > NBA_SCAN_HEURES_AVANCE:
+                continue
         eligibles.append(m)
     return eligibles
 
@@ -3944,16 +3909,16 @@ def run_sniper_nba():
             _invalider_pit_index_memo()
             _espn_scoreboard_cache.clear()
 
-            # CLV : réparer blowouts à chaque cycle (pas seulement au boot)
-            _reparer_clv_aberrants_nba()
+            odds_cache = fetch_all_pinnacle_odds_nba()
+            etats_idx = _index_etats_scoreboard_nba()
+            _reparer_clv_aberrants_nba(odds_cache=odds_cache, etats_index=etats_idx)
             nb_attente = compter_paris_en_attente_nba()
             log_nba(f"🕵️ Tracking CLV ({nb_attente} pari(s) en attente)...")
-            traquer_et_actualiser_clv_nba()
+            traquer_et_actualiser_clv_nba(odds_cache=odds_cache, etats_index=etats_idx)
 
             bankroll_actuelle = calculer_bankroll_dynamique_nba()
             log_nba(f"💰 Capital Dynamique Disponible : {bankroll_actuelle} €")
 
-            odds_cache = fetch_all_pinnacle_odds_nba()
             matchs = get_nba_games_today(odds_cache=odds_cache)
             opportunites = []
             # Ne pas spammer stats.nba.com (timeouts PA) s'il n'y a rien à scorer
