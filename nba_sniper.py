@@ -224,13 +224,20 @@ NBA_EDGE_DYNAMIQUE_GP_PLEIN = float(os.environ.get("NBA_EDGE_DYNAMIQUE_GP_PLEIN"
 # Tolérance (pts) pour matcher une cote de clôture quand la ligne a bougé (CLV approx).
 NBA_CLV_LIGNE_TOLERANCE = float(os.environ.get("NBA_CLV_LIGNE_TOLERANCE", "1.5"))
 # Écart relatif max |clv-prise|/prise accepté (sinon live blowout / mauvaise close).
+# Aligné NHL (~0.45) mais un peu plus strict ; ML encore plus serré (steam live).
 NBA_CLV_MAX_DEV_REL = float(os.environ.get("NBA_CLV_MAX_DEV_REL", "0.35"))
-# Snapshot close historique Odds API (tip−N min) si Cote_CLV encore = prise au règlement.
+NBA_CLV_MAX_DEV_REL_ML = float(os.environ.get("NBA_CLV_MAX_DEV_REL_ML", "0.20"))
+# Rejette une close ML si le favori ML ≠ favori spread (même snapshot Pinnacle).
+NBA_CLV_COHERENCE_ML_SPREAD = _env_bool("NBA_CLV_COHERENCE_ML_SPREAD", True)
+# Snapshot historique Odds API (tip−N) — SECOURS seulement si jamais tracké en pré-tip
+# (modèle NHL : close = dernier poll pré-match ; pas d'écrasement d'une bonne close live).
 NBA_CLV_HISTORIQUE_ACTIF = _env_bool("NBA_CLV_HISTORIQUE_ACTIF", True)
 NBA_CLV_HISTORIQUE_MINUTES = float(os.environ.get("NBA_CLV_HISTORIQUE_MINUTES", "5"))
 # Cycle plus court (s) quand des paris EN ATTENTE ont tip dans ≤ cette fenêtre (h).
 NBA_CLV_POLL_PROCHE_TIP_H = float(os.environ.get("NBA_CLV_POLL_PROCHE_TIP_H", "3"))
 NBA_CLV_POLL_PROCHE_TIP_S = float(os.environ.get("NBA_CLV_POLL_PROCHE_TIP_S", "300"))
+# États « pré-tip » (gel CLV hors de ces états) — miroir NHL FUT/PRE.
+ETATS_MATCH_CLV_NBA = {"PRE", "FUT", "SCHEDULED"}
 
 # Marchés actifs (ML=moneyline, SPREAD=handicap, TOTAL=total points).
 NBA_MARCHES_ACTIFS = {
@@ -796,6 +803,8 @@ def fetch_live_scoreboard():
             "game_id": g.get("gameId"),
             "date_utc": g.get("gameTimeUTC"),
             "statut": g.get("gameStatusText"),
+            # 1=scheduled, 2=in progress, 3=final (cdn.nba.com) — gel CLV style NHL
+            "game_status": g.get("gameStatus"),
             "domicile": home.get("teamTricode"),
             "exterieur": away.get("teamTricode"),
             "score_domicile": home.get("score"),
@@ -2995,9 +3004,16 @@ def _extraire_cote_clv_nba(home, away, type_pari, cote_actuelle, odds_cache=None
     return _ok(prix, exact=exact, ligne_prise=cle_dom, ligne_cloture=L)
 
 
-def _cote_clv_plausible_nba(cote_prise, cote_clv, max_dev_rel=None):
-    """Rejette les cotes live blowout (ex. ML 3.01 → 1.25) qui ne sont pas une close pré-tip."""
-    max_dev = NBA_CLV_MAX_DEV_REL if max_dev_rel is None else float(max_dev_rel)
+def _cote_clv_plausible_nba(cote_prise, cote_clv, max_dev_rel=None, type_pari=None):
+    """Rejette les cotes live blowout (ex. ML 3.01 → 1.25) qui ne sont pas une close pré-tip.
+
+    ML : seuil dédié ``NBA_CLV_MAX_DEV_REL_ML`` (plus strict) — pattern NHL + garde steam.
+    """
+    if max_dev_rel is None:
+        tp = str(type_pari or "").strip().upper()
+        max_dev = NBA_CLV_MAX_DEV_REL_ML if tp.startswith("VICTOIRE") else NBA_CLV_MAX_DEV_REL
+    else:
+        max_dev = float(max_dev_rel)
     try:
         prise = float(cote_prise)
         clv = float(cote_clv)
@@ -3006,6 +3022,112 @@ def _cote_clv_plausible_nba(cote_prise, cote_clv, max_dev_rel=None):
     if prise <= 1.0 or clv <= 1.0:
         return False
     return abs(clv - prise) / prise <= max_dev
+
+
+def _ml_coherent_avec_spread_nba(cotes, type_pari, home, away) -> bool:
+    """True si favori ML et favori spread du même snapshot Pinnacle sont alignés.
+
+    Ex. PHI ML 1.76 (favori) + ligne principale CLE −4.5 (PHI outsider) → incohérent
+    (souvent cote live / mauvaise close). Spread/total : toujours True.
+    """
+    if not NBA_CLV_COHERENCE_ML_SPREAD or not cotes:
+        return True
+    tp = str(type_pari or "").strip().upper()
+    if not tp.startswith("VICTOIRE"):
+        return True
+    try:
+        c1, c2 = float(cotes["cote_1"]), float(cotes["cote_2"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    main = _ligne_principale_nba(cotes.get("spreads"))
+    if main is None:
+        return True
+    # Match serré : skip (juice peut croiser ML ≈ even et spread ±1.5)
+    if abs(main) < 1.5 and abs(c1 - c2) / min(c1, c2) < 0.08:
+        return True
+    home_ml_fav = c1 < c2
+    home_spread_fav = main < 0
+    return home_ml_fav == home_spread_fav
+
+
+def _normaliser_etat_scoreboard_nba(game_status=None, statut_texte=None) -> str | None:
+    """Mappe cdn.nba.com → PRE / LIVE / OFF (miroir NHL gameState)."""
+    try:
+        gs = int(game_status) if game_status is not None else None
+    except (TypeError, ValueError):
+        gs = None
+    if gs == 1:
+        return "PRE"
+    if gs == 2:
+        return "LIVE"
+    if gs == 3:
+        return "OFF"
+    txt = str(statut_texte or "").strip().lower()
+    if not txt:
+        return None
+    if any(k in txt for k in ("final", "end", "terminé", "termine")):
+        return "OFF"
+    if any(k in txt for k in ("progress", "q1", "q2", "q3", "q4", "ot", "half", "live")):
+        return "LIVE"
+    if any(k in txt for k in ("schedul", "pregame", "pre-game", "not start", "tip")):
+        return "PRE"
+    return None
+
+
+def _etat_depuis_espn_nba(home, away, date_utc=None) -> str | None:
+    """État match via ESPN (repli PA si cdn.nba.com down)."""
+    ev = _trouver_event_espn(home, away, date_utc=date_utc)
+    if not ev:
+        return None
+    st = (ev.get("status") or {})
+    typ = st.get("type") or {}
+    name = str(typ.get("name") or typ.get("state") or "").upper()
+    state = str(typ.get("state") or st.get("state") or "").lower()
+    if typ.get("completed") or name in ("STATUS_FINAL", "STATUS_FULL_TIME") or state == "post":
+        return "OFF"
+    if name in (
+        "STATUS_IN_PROGRESS", "STATUS_HALFTIME", "STATUS_END_PERIOD",
+        "STATUS_END_OF_PERIOD", "STATUS_OVERTIME",
+    ) or state == "in":
+        return "LIVE"
+    if name in ("STATUS_SCHEDULED", "STATUS_PREGAME", "STATUS_DELAYED") or state == "pre":
+        return "PRE"
+    return None
+
+
+def _index_etats_scoreboard_nba(scoreboard=None) -> dict:
+    """Index (game_id → état) et ((dom, ext) → état) pour un cycle CLV."""
+    jeux = scoreboard if scoreboard is not None else fetch_live_scoreboard()
+    by_id, by_teams = {}, {}
+    for m in jeux or []:
+        etat = _normaliser_etat_scoreboard_nba(m.get("game_status"), m.get("statut"))
+        if not etat:
+            continue
+        gid = str(m.get("game_id") or "").strip()
+        if gid:
+            by_id[gid] = etat
+        dom, ext = m.get("domicile"), m.get("exterieur")
+        if dom and ext:
+            by_teams[(dom, ext)] = etat
+    return {"by_id": by_id, "by_teams": by_teams}
+
+
+def _etat_match_nba(game_id=None, home=None, away=None, date_utc=None, etats_index=None) -> str | None:
+    """État match PRE/LIVE/OFF — miroir ``_etat_match_nhl`` (FUT/PRE vs LIVE/OFF).
+
+    1. Scoreboard cdn.nba.com (index cycle)
+    2. ESPN scoreboard
+    """
+    gid = str(game_id or "").split("|")[0].strip()
+    idx = etats_index or {}
+    by_id, by_teams = idx.get("by_id") or {}, idx.get("by_teams") or {}
+    if gid and gid in by_id:
+        return by_id[gid]
+    if home and away and (home, away) in by_teams:
+        return by_teams[(home, away)]
+    if home and away:
+        return _etat_depuis_espn_nba(home, away, date_utc=date_utc)
+    return None
 
 
 def _tip_utc_match_nba(home, away, odds_cache=None, tip_hint=None):
@@ -3020,12 +3142,30 @@ def _tip_utc_match_nba(home, away, odds_cache=None, tip_hint=None):
 
 
 def _match_deja_tippe_nba(home, away, odds_cache=None, maintenant=None, tip_hint=None):
-    """True si tip-off déjà passé — figer la CLV (plus de cotes live)."""
+    """True si tip-off déjà passé (horloge) — repli si état scoreboard inconnu."""
     maintenant = maintenant or datetime.now(timezone.utc)
     tip = _tip_utc_match_nba(home, away, odds_cache, tip_hint=tip_hint)
     if tip is None:
         return False
     return maintenant >= tip
+
+
+def _match_clv_fige_nba(
+    home, away, game_id=None, odds_cache=None, maintenant=None,
+    tip_hint=None, etats_index=None,
+) -> bool:
+    """True → ne plus mettre à jour Cote_CLV (match commencé / fini).
+
+    Priorité comme NHL : état officiel PRE uniquement ; horloge tip en secours.
+    """
+    etat = _etat_match_nba(
+        game_id=game_id, home=home, away=away, date_utc=tip_hint, etats_index=etats_index,
+    )
+    if etat:
+        return etat not in ETATS_MATCH_CLV_NBA
+    return _match_deja_tippe_nba(
+        home, away, odds_cache=odds_cache, maintenant=maintenant, tip_hint=tip_hint,
+    )
 
 
 def _clv_non_trackee(row_or_prise, cote_clv=None) -> bool:
@@ -3170,7 +3310,10 @@ def _fetch_cotes_historiques_tip_nba(home, away, tip_utc, tip_alternatifs=None):
 
 
 def _appliquer_cloture_historique_nba(row, odds_hist=None, tip_utc=None):
-    """Remplit Cote_CLV depuis snapshot historique tip−N ; marque CLV_OK=OUI."""
+    """Secours uniquement : remplit Cote_CLV si jamais tracké en pré-tip (modèle NHL).
+
+    N'écrase pas une close live déjà capturée (``CLV_OK=OUI`` / prise≠clv).
+    """
     if not _clv_non_trackee(row):
         return False
     dom, ext, typ = row.get("Domicile"), row.get("Exterieur"), row.get("Pari")
@@ -3181,14 +3324,20 @@ def _appliquer_cloture_historique_nba(row, odds_hist=None, tip_utc=None):
         odds_hist = _fetch_cotes_historiques_tip_nba(dom, ext, tip)
     if not odds_hist:
         return False
+    if not _ml_coherent_avec_spread_nba(odds_hist, typ, dom, ext):
+        log_nba(
+            f"⚠️ CLV historique incohérent ML↔spread {ext}@{dom} {typ} — ignoré",
+            level="warning",
+        )
+        return False
     cache = {(dom, ext): odds_hist}
     nv = _extraire_cote_clv_nba(dom, ext, typ, row.get("Cote_CLV"), cache)
     try:
         nv_f = float(nv)
     except (TypeError, ValueError):
         return False
-    # Historique tip−5 = vraie close : tolérance plus large (présaison bouge fort)
-    if not _cote_clv_plausible_nba(row.get("Cote_Prise"), nv_f, max_dev_rel=0.85):
+    # Historique tip−5 : tolérance large (présaison) mais toujours filtrée ML/cohérence
+    if not _cote_clv_plausible_nba(row.get("Cote_Prise"), nv_f, max_dev_rel=0.85, type_pari=typ):
         log_nba(
             f"⚠️ CLV historique écart extrême {ext}@{dom} {typ} : "
             f"prise {row.get('Cote_Prise')} → {nv}",
@@ -3243,14 +3392,15 @@ def _backfill_clv_historique_nba(max_matchs=40):
 
 
 def _reparer_clv_aberrants_nba():
-    """Remet Cote_CLV = Cote_Prise si l'écart est absurde (CLV live post-tip)."""
+    """Remet Cote_CLV = Cote_Prise si l'écart est absurde (CLV live post-tip) — pattern NHL."""
     if not os.path.exists(FICHIER_JOURNAL_NBA):
         return
     rows, modifie, n = [], False, 0
     with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             prise, clv = row.get("Cote_Prise"), row.get("Cote_CLV")
-            if prise and clv and not _cote_clv_plausible_nba(prise, clv):
+            typ = row.get("Pari")
+            if prise and clv and not _cote_clv_plausible_nba(prise, clv, type_pari=typ):
                 row["Cote_CLV"] = prise
                 row["CLV_OK"] = "NON"
                 modifie = True
@@ -3264,32 +3414,47 @@ def _reparer_clv_aberrants_nba():
         publier_journal_dashboard_nba()
         log_nba(
             f"🛠️ CLV réparé — {n} ligne(s) avec Cote_CLV aberrante "
-            f"(écart >{NBA_CLV_MAX_DEV_REL:.0%} vs prise) → reset à Cote_Prise"
+            f"(écart > seuil vs prise, ML≤{NBA_CLV_MAX_DEV_REL_ML:.0%}) → reset à Cote_Prise"
         )
 
 
 def traquer_et_actualiser_clv_nba():
-    """Met à jour Cote_CLV uniquement en pré-tip ; ignore les écarts absurdes (live)."""
+    """Met à jour Cote_CLV uniquement en pré-match (PRE) — modèle NHL.
+
+    Gel dès LIVE/OFF (scoreboard nba.com / ESPN) ; horloge tip en secours.
+    Close = dernier poll Pinnacle pré-tip plausible (+ cohérence ML↔spread).
+    """
     if not os.path.exists(FICHIER_JOURNAL_NBA):
         return
     odds_cache = fetch_all_pinnacle_odds_nba()
+    etats_index = _index_etats_scoreboard_nba()
     rows, maj = [], False
-    n_upd = n_tip = n_no_odds = n_skip_plaus = 0
+    n_upd = n_fige = n_no_odds = n_skip_plaus = n_skip_coh = 0
     maintenant = datetime.now(timezone.utc)
     with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             if row.get("Statut") == "EN ATTENTE":
                 dom, ext, type_pari = row.get("Domicile"), row.get("Exterieur"), row.get("Pari")
-                if _match_deja_tippe_nba(dom, ext, odds_cache, maintenant=maintenant):
-                    n_tip += 1
+                game_id = str(row.get("ID_Match") or "").split("|")[0]
+                if _match_clv_fige_nba(
+                    dom, ext, game_id=game_id, odds_cache=odds_cache,
+                    maintenant=maintenant, tip_hint=row.get("Date"),
+                    etats_index=etats_index,
+                ):
+                    n_fige += 1
                     rows.append(row)
                     continue
-                if not get_odds_for_match_nba(dom, ext, odds_cache):
+                cotes = get_odds_for_match_nba(dom, ext, odds_cache)
+                if not cotes:
                     n_no_odds += 1
                     rows.append(row)
                     continue
                 nv_cote = _extraire_cote_clv_nba(dom, ext, type_pari, row.get("Cote_CLV"), odds_cache)
-                if nv_cote != row.get("Cote_CLV") and _cote_clv_plausible_nba(row.get("Cote_Prise"), nv_cote):
+                plausible = _cote_clv_plausible_nba(
+                    row.get("Cote_Prise"), nv_cote, type_pari=type_pari,
+                )
+                coherent = _ml_coherent_avec_spread_nba(cotes, type_pari, dom, ext)
+                if nv_cote != row.get("Cote_CLV") and plausible and coherent:
                     row["Cote_CLV"] = nv_cote
                     row["CLV_OK"] = "OUI"
                     maj = True
@@ -3297,13 +3462,20 @@ def traquer_et_actualiser_clv_nba():
                 elif (
                     nv_cote == row.get("Cote_CLV")
                     and str(row.get("CLV_OK") or "").upper() != "OUI"
-                    and get_odds_for_match_nba(dom, ext, odds_cache)
+                    and coherent
                 ):
                     # Cote inchangée mais snapshot pré-tip vu → close connue (plat)
                     row["CLV_OK"] = "OUI"
                     maj = True
                     n_upd += 1
-                elif nv_cote != row.get("Cote_CLV") and not _cote_clv_plausible_nba(row.get("Cote_Prise"), nv_cote):
+                elif nv_cote != row.get("Cote_CLV") and not coherent:
+                    n_skip_coh += 1
+                    log_nba(
+                        f"⚠️ CLV ignoré (ML↔spread incohérent) {ext}@{dom} {type_pari} : "
+                        f"prise {row.get('Cote_Prise')} → {nv_cote}",
+                        level="warning",
+                    )
+                elif nv_cote != row.get("Cote_CLV") and not plausible:
                     n_skip_plaus += 1
                     log_nba(
                         f"⚠️ CLV ignoré (écart trop fort) {ext}@{dom} {type_pari} : "
@@ -3317,10 +3489,10 @@ def traquer_et_actualiser_clv_nba():
             writer.writeheader()
             writer.writerows(rows)
         publier_journal_dashboard_nba()
-    if n_upd or n_tip or n_no_odds or n_skip_plaus:
+    if n_upd or n_fige or n_no_odds or n_skip_plaus or n_skip_coh:
         log_nba(
-            f"📈 CLV cycle — maj={n_upd} | figé tip={n_tip} | sans cotes={n_no_odds} | "
-            f"écart rejeté={n_skip_plaus}"
+            f"📈 CLV cycle — maj={n_upd} | figé={n_fige} | sans cotes={n_no_odds} | "
+            f"écart rejeté={n_skip_plaus} | incohérent={n_skip_coh}"
         )
 
 
@@ -3540,7 +3712,7 @@ def lancer_la_balayeuse_nba():
             if not res:
                 rows.append(row)
                 continue
-            # Close historique si tracking live n'a rien capturé
+            # Historique tip−N = secours seulement (jamais tracké en pré-tip) — modèle NHL
             if _clv_non_trackee(row):
                 cle_h = (dom, ext, str(game_id)[:8])
                 if cle_h not in hist_cache:
