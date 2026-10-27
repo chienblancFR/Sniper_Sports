@@ -174,15 +174,24 @@ NBA_TELEGRAM_CHAT_ID = os.environ.get("NBA_TELEGRAM_CHAT_ID") or os.environ.get(
 NBA_SCAN_HEURES_AVANCE = float(os.environ.get("NBA_SCAN_HEURES_AVANCE", "12"))
 
 # Gate lineups / absences (pattern NHL_ATTENDRE_GARDIENS_CONFIRMES) — live only.
-# true = aucun pari tant que lineups/injuries ESPN pas « prêts » (voir
-# `lineups_sont_confirmes_nba`).
+# true = aucun pari tant que lineups pas « prêts » (voir `lineups_sont_confirmes_nba`).
 NBA_ATTENDRE_LINEUPS_CONFIRMES = _env_bool("NBA_ATTENDRE_LINEUPS_CONFIRMES", True)
-# Minutes avant tip : utilisé seulement si ``NBA_LINEUP_REQUIRE_STARTERS=false``
+# Minutes avant tip : used seulement si ``NBA_LINEUP_REQUIRE_STARTERS=false``
 # (repli « injuries OK dans la fenêtre »). Défaut 240 = 4 h.
 NBA_LINEUP_CONFIRM_MINUTES = float(os.environ.get("NBA_LINEUP_CONFIRM_MINUTES", "240"))
-# true (défaut) = ne parier que lorsque ESPN a 5 starters domicile ET extérieur
-# (dès que les deux lineups sont confirmées, sans attendre une fenêtre horaire).
+# true = exiger starters confirmés (Rotowire confirmed / ESPN 5+5) sauf si EXPECTED OK.
 NBA_LINEUP_REQUIRE_STARTERS = _env_bool("NBA_LINEUP_REQUIRE_STARTERS", True)
+# Rotowire public (expected tôt dans la journée, confirmed ~60–90 min avant tip).
+NBA_LINEUP_ROTOWIRE_ACTIF = _env_bool("NBA_LINEUP_ROTOWIRE_ACTIF", True)
+NBA_LINEUP_ROTOWIRE_TTL_S = float(os.environ.get("NBA_LINEUP_ROTOWIRE_TTL_S", "90"))
+# Paper : accepter lineup « Expected » Rotowire dans cette fenêtre (min avant tip).
+# ESPN boxscore starters arrivent souvent trop tard (après tip → gel PRE = 0 pari).
+NBA_LINEUP_ACCEPT_EXPECTED = _env_bool("NBA_LINEUP_ACCEPT_EXPECTED", True)
+# Défaut 12 h = aligné sur NBA_SCAN_HEURES_AVANCE (expected dispo tôt côté Rotowire).
+NBA_LINEUP_EXPECTED_MINUTES = float(os.environ.get("NBA_LINEUP_EXPECTED_MINUTES", "720"))
+# Poll plus fréquent (s) quand tip dans ≤ H h et lineups pas encore prêts.
+NBA_LINEUP_POLL_PROCHE_TIP_H = float(os.environ.get("NBA_LINEUP_POLL_PROCHE_TIP_H", "3"))
+NBA_LINEUP_POLL_PROCHE_TIP_S = float(os.environ.get("NBA_LINEUP_POLL_PROCHE_TIP_S", "90"))
 # Ajuster mu pour joueurs Out/Doubtful (proxy minutes×surplus pts).
 NBA_ABSENCES_ACTIF = _env_bool("NBA_ABSENCES_ACTIF", True)
 NBA_STAR_MIN_MPG = float(os.environ.get("NBA_STAR_MIN_MPG", "20"))
@@ -831,6 +840,8 @@ _QUESTIONABLE_STATUSES = {"QUESTIONABLE", "DAY-TO-DAY", "DAY TO DAY", "GTD"}
 
 _espn_scoreboard_cache: dict = {}  # date_key -> list events summary
 _player_stats_memo: dict | None = None
+_rotowire_lineups_cache: dict = {"ts": 0.0, "by_match": {}}
+ROTOWIRE_NBA_LINEUPS_URL = "https://www.rotowire.com/basketball/nba-lineups.php"
 
 
 def _espn_abbrev_to_nba(abbrev):
@@ -894,15 +905,108 @@ def _trouver_event_espn(home, away, date_utc=None):
     return None
 
 
-def fetch_espn_lineups_injuries_nba(home, away, date_utc=None):
-    """Injury report + starters ESPN pour un match.
+def _parse_rotowire_side_list(ul_html: str) -> dict:
+    """Parse une liste Rotowire (visit/home) → status + starters + outs."""
+    status = "unknown"
+    if re.search(r"lineup__status\s+is-confirmed", ul_html, re.I):
+        status = "confirmed"
+    elif re.search(r"lineup__status\s+is-expected", ul_html, re.I):
+        status = "expected"
+    starters = []
+    for m in re.finditer(
+        r'lineup__player(?![^>]*\bhide\b)[^>]*>.*?<a[^>]*title="([^"]+)"',
+        ul_html,
+        flags=re.I | re.S,
+    ):
+        nom = (m.group(1) or "").strip()
+        if nom and nom not in starters:
+            starters.append(nom)
+        if len(starters) >= 5:
+            break
+    outs = []
+    for m in re.finditer(
+        r'<a[^>]*title="([^"]+)"[^>]*>[^<]*</a>\s*<span class="lineup__inj">\s*([^<]+)',
+        ul_html,
+        flags=re.I | re.S,
+    ):
+        nom, inj = (m.group(1) or "").strip(), (m.group(2) or "").strip().upper()
+        if nom and inj:
+            outs.append((nom, inj))
+    return {"status": status, "starters": starters[:5], "outs": outs}
 
-    Retourne dict ::
-        fetch_ok, event_id, injuries_fetched,
-        starters_home, starters_away,
-        absences: {tri: [(name, weight, status), ...]},
-        source
+
+def fetch_rotowire_lineups_nba(force=False) -> dict:
+    """Page Rotowire NBA lineups (1 HTTP) → ``{(home, away): info}``.
+
+    Status par côté : ``confirmed`` / ``expected``. Starters + Outs « May not play ».
+    Cache TTL ``NBA_LINEUP_ROTOWIRE_TTL_S`` (défaut 90 s).
     """
+    global _rotowire_lineups_cache
+    now = time.time()
+    if (
+        not force
+        and _rotowire_lineups_cache.get("by_match")
+        and (now - float(_rotowire_lineups_cache.get("ts") or 0)) < max(NBA_LINEUP_ROTOWIRE_TTL_S, 15.0)
+    ):
+        return _rotowire_lineups_cache["by_match"]
+    by_match: dict = {}
+    if not NBA_LINEUP_ROTOWIRE_ACTIF:
+        _rotowire_lineups_cache = {"ts": now, "by_match": by_match}
+        return by_match
+    try:
+        r = requests.get(
+            ROTOWIRE_NBA_LINEUPS_URL,
+            timeout=25,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if r.status_code != 200:
+            log_nba(f"⚠️ Rotowire lineups HTTP {r.status_code}", level="warning")
+            return _rotowire_lineups_cache.get("by_match") or {}
+        html = r.text or ""
+    except Exception as e:
+        log_nba(f"⚠️ Rotowire lineups : {type(e).__name__}: {e}", level="warning")
+        return _rotowire_lineups_cache.get("by_match") or {}
+
+    for chunk in re.split(r'class="lineup is-nba"', html)[1:]:
+        abbrs = re.findall(r'lineup__abbr">\s*([A-Z]{2,3})\s*<', chunk)
+        if len(abbrs) < 2:
+            continue
+        away = _espn_abbrev_to_nba(abbrs[0])
+        home = _espn_abbrev_to_nba(abbrs[1])
+        visit_m = re.search(
+            r'class="lineup__list is-visit"(.*?)class="lineup__list is-home"',
+            chunk,
+            flags=re.I | re.S,
+        )
+        home_m = re.search(
+            r'class="lineup__list is-home"(.*?)(?:class="lineup__bottom"|$)',
+            chunk,
+            flags=re.I | re.S,
+        )
+        side_a = _parse_rotowire_side_list(visit_m.group(1) if visit_m else "")
+        side_h = _parse_rotowire_side_list(home_m.group(1) if home_m else "")
+        by_match[(home, away)] = {
+            "home": home,
+            "away": away,
+            "status_home": side_h["status"],
+            "status_away": side_a["status"],
+            "starters_home": side_h["starters"],
+            "starters_away": side_a["starters"],
+            "outs_home": side_h["outs"],
+            "outs_away": side_a["outs"],
+        }
+    _rotowire_lineups_cache = {"ts": now, "by_match": by_match}
+    if by_match:
+        n_conf = sum(
+            1 for v in by_match.values()
+            if v.get("status_home") == "confirmed" and v.get("status_away") == "confirmed"
+        )
+        log_nba(f"📋 Rotowire lineups : {len(by_match)} match(s), {n_conf} confirmed des 2 côtés")
+    return by_match
+
+
+def fetch_espn_lineups_injuries_nba(home, away, date_utc=None):
+    """Injury report + starters ESPN (boxscore souvent vide en pré-tip)."""
     out = {
         "fetch_ok": False,
         "event_id": None,
@@ -911,6 +1015,7 @@ def fetch_espn_lineups_injuries_nba(home, away, date_utc=None):
         "starters_away": 0,
         "absences": {home: [], away: []},
         "source": "indisponible",
+        "lineup_status": "unknown",
     }
     ev = _trouver_event_espn(home, away, date_utc=date_utc)
     if not ev:
@@ -933,8 +1038,6 @@ def fetch_espn_lineups_injuries_nba(home, away, date_utc=None):
 
     out["fetch_ok"] = True
     out["source"] = "espn"
-
-    # Blessures par équipe
     q_w = min(max(NBA_ABSENCE_QUESTIONABLE_WEIGHT, 0.0), 1.0)
     absences = {home: [], away: []}
     for block in data.get("injuries") or []:
@@ -953,7 +1056,6 @@ def fetch_espn_lineups_injuries_nba(home, away, date_utc=None):
     out["absences"] = absences
     out["injuries_fetched"] = True
 
-    # Starters boxscore (souvent dispo proche tip / in-game)
     for pblock in (data.get("boxscore") or {}).get("players") or []:
         tri = _espn_abbrev_to_nba((pblock.get("team") or {}).get("abbreviation"))
         n_start = 0
@@ -965,33 +1067,100 @@ def fetch_espn_lineups_injuries_nba(home, away, date_utc=None):
             out["starters_home"] = n_start
         elif tri == away:
             out["starters_away"] = n_start
+    if out["starters_home"] >= 5 and out["starters_away"] >= 5:
+        out["lineup_status"] = "confirmed"
+    return out
 
+
+def fetch_lineups_injuries_nba(home, away, date_utc=None, rotowire_cache=None):
+    """Fusion Rotowire (lineups tôt) + ESPN (injuries / starters late).
+
+    Rotowire ``confirmed``/``expected`` ouvre le gate bien avant le boxscore ESPN
+    (souvent vide jusqu'au tip — incompatible avec gel PRE).
+    """
+    espn = fetch_espn_lineups_injuries_nba(home, away, date_utc=date_utc)
+    out = dict(espn)
+    out.setdefault("lineup_status", "unknown")
+    out["starters_names_home"] = []
+    out["starters_names_away"] = []
+
+    rw_all = rotowire_cache if rotowire_cache is not None else fetch_rotowire_lineups_nba()
+    rw = (rw_all or {}).get((home, away))
+    if not rw:
+        return out
+
+    sh, sa = rw.get("starters_home") or [], rw.get("starters_away") or []
+    out["starters_names_home"], out["starters_names_away"] = sh, sa
+    if len(sh) >= 5:
+        out["starters_home"] = max(int(out.get("starters_home") or 0), len(sh))
+    if len(sa) >= 5:
+        out["starters_away"] = max(int(out.get("starters_away") or 0), len(sa))
+
+    st_h, st_a = rw.get("status_home"), rw.get("status_away")
+    if st_h == "confirmed" and st_a == "confirmed":
+        out["lineup_status"] = "confirmed"
+    elif st_h in ("confirmed", "expected") and st_a in ("confirmed", "expected"):
+        if out.get("lineup_status") != "confirmed":
+            out["lineup_status"] = "expected" if "expected" in (st_h, st_a) else "confirmed"
+    out["source"] = "rotowire+espn" if out.get("fetch_ok") else "rotowire"
+    out["fetch_ok"] = True
+
+    # Absences Rotowire (Out) fusionnées si absentes côté ESPN
+    absences = out.get("absences") or {home: [], away: []}
+    for tri, outs in ((home, rw.get("outs_home") or []), (away, rw.get("outs_away") or [])):
+        known = {_norm_player_name(n) for n, *_ in absences.get(tri, [])}
+        for nom, inj in outs:
+            if "OUT" not in inj.upper() and inj.upper() not in _ABSENT_STATUSES:
+                continue
+            if _norm_player_name(nom) in known:
+                continue
+            absences.setdefault(tri, []).append((nom, 1.0, "OUT"))
+            known.add(_norm_player_name(nom))
+    out["absences"] = absences
+    out["injuries_fetched"] = bool(out.get("injuries_fetched") or absences.get(home) is not None)
     return out
 
 
 def lineups_sont_confirmes_nba(info, tip_utc, maintenant=None):
     """True si on peut parier (gate lineups).
 
-    Par défaut (``NBA_LINEUP_REQUIRE_STARTERS=true``) : uniquement quand ESPN
-    publie **5 starters domicile et 5 extérieur** — dès que c'est le cas,
-    on analyse (pas de délai artificiel tip−Xh).
-
-    Si ``NBA_LINEUP_REQUIRE_STARTERS=false`` : repli legacy = rapport blessures
-    OK et tip dans ≤ ``NBA_LINEUP_CONFIRM_MINUTES``.
+    Ordre :
+    1. Rotowire/ESPN **confirmed** (5 starters chaque côté) → OK immédiat
+    2. Rotowire **expected** si ``NBA_LINEUP_ACCEPT_EXPECTED`` et tip dans
+       ≤ ``NBA_LINEUP_EXPECTED_MINUTES`` (paper — plus tôt que ESPN boxscore)
+    3. Legacy : ``REQUIRE_STARTERS=false`` + injuries + fenêtre CONFIRM_MINUTES
     """
     if not info or not info.get("fetch_ok"):
         return False
-    if info.get("starters_home", 0) >= 5 and info.get("starters_away", 0) >= 5:
+    starters_ok = (
+        int(info.get("starters_home") or 0) >= 5
+        and int(info.get("starters_away") or 0) >= 5
+    )
+    status = str(info.get("lineup_status") or "").lower()
+    if starters_ok and status == "confirmed":
+        return True
+    if starters_ok and status != "expected":
+        # ESPN 5+5 sans flag Rotowire
+        return True
+    maintenant = maintenant or datetime.now(timezone.utc)
+    minutes = None
+    if tip_utc is not None:
+        minutes = (tip_utc - maintenant).total_seconds() / 60.0
+    if (
+        NBA_LINEUP_ACCEPT_EXPECTED
+        and starters_ok
+        and status == "expected"
+        and minutes is not None
+        and 0 < minutes <= NBA_LINEUP_EXPECTED_MINUTES
+    ):
         return True
     if NBA_LINEUP_REQUIRE_STARTERS:
         return False
     if not info.get("injuries_fetched"):
         return False
-    maintenant = maintenant or datetime.now(timezone.utc)
-    if tip_utc is None:
+    if tip_utc is None or minutes is None:
         return False
-    minutes = (tip_utc - maintenant).total_seconds() / 60.0
-    return minutes <= NBA_LINEUP_CONFIRM_MINUTES
+    return 0 < minutes <= NBA_LINEUP_CONFIRM_MINUTES
 
 
 def _charger_player_stats_saison(season_year, season_type="Regular Season", force=False):
@@ -3883,16 +4052,19 @@ def run_sniper_nba():
             f"{NBA_MODEL_TRUST_MAX:.0%} à {NBA_MODEL_TRUST_GP_PLEIN:.0f}+ GP (reste : no-vig Pinnacle Shin)"
         )
     if NBA_ATTENDRE_LINEUPS_CONFIRMES:
-        if NBA_LINEUP_REQUIRE_STARTERS:
-            log_nba(
-                "⏳ Gate lineups ESPN actif — pari seulement quand 5 starters "
-                "domicile + 5 extérieur sont publiés (dès confirmation, sans délai tip−Xh)."
-            )
+        parts = ["⏳ Gate lineups actif —"]
+        if NBA_LINEUP_ROTOWIRE_ACTIF:
+            parts.append("Rotowire confirmed")
+            if NBA_LINEUP_ACCEPT_EXPECTED:
+                parts.append(
+                    f"ou Expected ≤{NBA_LINEUP_EXPECTED_MINUTES:g} min avant tip"
+                )
+            parts.append("+ ESPN injuries")
+        elif NBA_LINEUP_REQUIRE_STARTERS:
+            parts.append("5 starters ESPN chaque côté")
         else:
-            log_nba(
-                f"⏳ Gate lineups ESPN actif — 5 starters OU injuries dans "
-                f"≤{NBA_LINEUP_CONFIRM_MINUTES:g} min avant tip."
-            )
+            parts.append(f"injuries ≤{NBA_LINEUP_CONFIRM_MINUTES:g} min avant tip")
+        log_nba(" ".join(parts))
     if NBA_ABSENCES_ACTIF:
         log_nba(
             f"🩹 Proxy absences actif — Out/Doubtful (MPG≥{NBA_STAR_MIN_MPG:g}) "
@@ -3926,10 +4098,15 @@ def run_sniper_nba():
             if NBA_ABSENCES_ACTIF and matchs:
                 player_stats = fetch_player_stats_nba()
 
+            n_attente_lineups = 0
             if not matchs:
                 log_nba("🏀 Aucun match NBA éligible dans la fenêtre de scan — veille active.")
             else:
                 log_nba(f"🏀 {len(matchs)} match(s) dans la fenêtre de scan.")
+
+            rw_cache = fetch_rotowire_lineups_nba() if (
+                matchs and (NBA_ATTENDRE_LINEUPS_CONFIRMES or NBA_ABSENCES_ACTIF)
+            ) else {}
 
             for m in matchs:
                 home, away = m.get("domicile"), m.get("exterieur")
@@ -3937,19 +4114,23 @@ def run_sniper_nba():
                     continue
 
                 tip_utc = _parse_utc_nba(m.get("date_utc"))
-                lineup_info = fetch_espn_lineups_injuries_nba(home, away, date_utc=m.get("date_utc"))
+                lineup_info = fetch_lineups_injuries_nba(
+                    home, away, date_utc=m.get("date_utc"), rotowire_cache=rw_cache,
+                )
                 lineups_ok = lineups_sont_confirmes_nba(lineup_info, tip_utc)
                 if NBA_ATTENDRE_LINEUPS_CONFIRMES and not lineups_ok:
+                    n_attente_lineups += 1
                     mins = (
                         (tip_utc - datetime.now(timezone.utc)).total_seconds() / 60.0
                         if tip_utc else float("nan")
                     )
                     log_nba(
-                        f"⏳ Attente lineups confirmés — {away} @ {home} "
-                        f"(source={lineup_info.get('source')}, "
-                        f"starters away/home "
-                        f"{lineup_info.get('starters_away')}/{lineup_info.get('starters_home')} "
-                        f"(besoin 5/5), tip−{mins:.0f} min) — aucun pari"
+                        f"⏳ Attente lineups — {away} @ {home} "
+                        f"(src={lineup_info.get('source')}, "
+                        f"status={lineup_info.get('lineup_status')}, "
+                        f"starters {lineup_info.get('starters_away')}/"
+                        f"{lineup_info.get('starters_home')}, "
+                        f"tip−{mins:.0f} min) — skip"
                     )
                     continue
 
@@ -4009,23 +4190,32 @@ def run_sniper_nba():
             for opp in opportunites:
                 _executer_opportunite_nba(opp)
 
-            # Poll CLV plus souvent si tip proche (sinon cycle 15 min)
+            # Poll plus souvent : tip proche (CLV) ou lineups encore manquants
             sleep_s = 900.0
+            maintenant = datetime.now(timezone.utc)
             if NBA_CLV_POLL_PROCHE_TIP_H > 0 and NBA_CLV_POLL_PROCHE_TIP_S > 0:
                 try:
-                    maintenant = datetime.now(timezone.utc)
-                    with open(FICHIER_JOURNAL_NBA, "r", encoding="utf-8") as f:
-                        for row in csv.DictReader(f):
-                            if row.get("Statut") != "EN ATTENTE":
-                                continue
-                            tip = _tip_utc_match_nba(
-                                row.get("Domicile"), row.get("Exterieur"), odds_cache,
-                            )
-                            if tip and 0 <= (tip - maintenant).total_seconds() <= NBA_CLV_POLL_PROCHE_TIP_H * 3600:
-                                sleep_s = min(sleep_s, NBA_CLV_POLL_PROCHE_TIP_S)
-                                break
+                    for row in _lire_journal_nba():
+                        if row.get("Statut") != "EN ATTENTE":
+                            continue
+                        tip = _tip_utc_match_nba(
+                            row.get("Domicile"), row.get("Exterieur"), odds_cache,
+                        )
+                        if tip and 0 <= (tip - maintenant).total_seconds() <= NBA_CLV_POLL_PROCHE_TIP_H * 3600:
+                            sleep_s = min(sleep_s, NBA_CLV_POLL_PROCHE_TIP_S)
+                            break
                 except OSError:
                     pass
+            if (
+                n_attente_lineups > 0
+                and NBA_LINEUP_POLL_PROCHE_TIP_H > 0
+                and NBA_LINEUP_POLL_PROCHE_TIP_S > 0
+            ):
+                for m in matchs:
+                    tip = _parse_utc_nba(m.get("date_utc"))
+                    if tip and 0 <= (tip - maintenant).total_seconds() <= NBA_LINEUP_POLL_PROCHE_TIP_H * 3600:
+                        sleep_s = min(sleep_s, NBA_LINEUP_POLL_PROCHE_TIP_S)
+                        break
             time.sleep(sleep_s)
         except Exception as e:
             log_nba(f"⚠️ Erreur système NBA : {e}", level="error")
