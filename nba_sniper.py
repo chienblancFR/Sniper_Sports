@@ -184,10 +184,9 @@ NBA_LINEUP_REQUIRE_STARTERS = _env_bool("NBA_LINEUP_REQUIRE_STARTERS", True)
 # Rotowire public (expected tôt dans la journée, confirmed ~60–90 min avant tip).
 NBA_LINEUP_ROTOWIRE_ACTIF = _env_bool("NBA_LINEUP_ROTOWIRE_ACTIF", True)
 NBA_LINEUP_ROTOWIRE_TTL_S = float(os.environ.get("NBA_LINEUP_ROTOWIRE_TTL_S", "90"))
-# Paper : accepter lineup « Expected » Rotowire dans cette fenêtre (min avant tip).
-# ESPN boxscore starters arrivent souvent trop tard (après tip → gel PRE = 0 pari).
-NBA_LINEUP_ACCEPT_EXPECTED = _env_bool("NBA_LINEUP_ACCEPT_EXPECTED", True)
-# Défaut 12 h = aligné sur NBA_SCAN_HEURES_AVANCE (expected dispo tôt côté Rotowire).
+# false (défaut) = uniquement lineups **confirmées** (Rotowire confirmed / ESPN 5+5).
+# true = assouplir : Expected Rotowire OK dans NBA_LINEUP_EXPECTED_MINUTES (paper soft).
+NBA_LINEUP_ACCEPT_EXPECTED = _env_bool("NBA_LINEUP_ACCEPT_EXPECTED", False)
 NBA_LINEUP_EXPECTED_MINUTES = float(os.environ.get("NBA_LINEUP_EXPECTED_MINUTES", "720"))
 # Poll plus fréquent (s) quand tip dans ≤ H h et lineups pas encore prêts.
 NBA_LINEUP_POLL_PROCHE_TIP_H = float(os.environ.get("NBA_LINEUP_POLL_PROCHE_TIP_H", "3"))
@@ -1122,13 +1121,11 @@ def fetch_lineups_injuries_nba(home, away, date_utc=None, rotowire_cache=None):
 
 
 def lineups_sont_confirmes_nba(info, tip_utc, maintenant=None):
-    """True si on peut parier (gate lineups).
+    """True si on peut parier (gate lineups — **confirmed only** par défaut).
 
-    Ordre :
-    1. Rotowire/ESPN **confirmed** (5 starters chaque côté) → OK immédiat
-    2. Rotowire **expected** si ``NBA_LINEUP_ACCEPT_EXPECTED`` et tip dans
-       ≤ ``NBA_LINEUP_EXPECTED_MINUTES`` (paper — plus tôt que ESPN boxscore)
-    3. Legacy : ``REQUIRE_STARTERS=false`` + injuries + fenêtre CONFIRM_MINUTES
+    - OK : Rotowire ``confirmed`` (2 côtés) ou ESPN boxscore 5+5
+    - KO : Rotowire ``expected`` (sauf si ``NBA_LINEUP_ACCEPT_EXPECTED=true``)
+    - Legacy : ``REQUIRE_STARTERS=false`` → injuries + fenêtre CONFIRM_MINUTES
     """
     if not info or not info.get("fetch_ok"):
         return False
@@ -1139,8 +1136,8 @@ def lineups_sont_confirmes_nba(info, tip_utc, maintenant=None):
     status = str(info.get("lineup_status") or "").lower()
     if starters_ok and status == "confirmed":
         return True
+    # ESPN 5+5 (ou autre source non-expected) = confirmé de facto
     if starters_ok and status != "expected":
-        # ESPN 5+5 sans flag Rotowire
         return True
     maintenant = maintenant or datetime.now(timezone.utc)
     minutes = None
@@ -1156,9 +1153,7 @@ def lineups_sont_confirmes_nba(info, tip_utc, maintenant=None):
         return True
     if NBA_LINEUP_REQUIRE_STARTERS:
         return False
-    if not info.get("injuries_fetched"):
-        return False
-    if tip_utc is None or minutes is None:
+    if not info.get("injuries_fetched") or tip_utc is None or minutes is None:
         return False
     return 0 < minutes <= NBA_LINEUP_CONFIRM_MINUTES
 
@@ -4054,12 +4049,11 @@ def run_sniper_nba():
     if NBA_ATTENDRE_LINEUPS_CONFIRMES:
         parts = ["⏳ Gate lineups actif —"]
         if NBA_LINEUP_ROTOWIRE_ACTIF:
-            parts.append("Rotowire confirmed")
+            parts.append("Rotowire/ESPN **confirmed** only")
             if NBA_LINEUP_ACCEPT_EXPECTED:
                 parts.append(
-                    f"ou Expected ≤{NBA_LINEUP_EXPECTED_MINUTES:g} min avant tip"
+                    f"(soft Expected ≤{NBA_LINEUP_EXPECTED_MINUTES:g} min)"
                 )
-            parts.append("+ ESPN injuries")
         elif NBA_LINEUP_REQUIRE_STARTERS:
             parts.append("5 starters ESPN chaque côté")
         else:

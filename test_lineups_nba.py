@@ -58,7 +58,7 @@ def test_parse_rotowire_page():
     assert any("Carter" in n for n, _ in g["outs_home"])
 
 
-def test_gate_expected_dans_fenetre():
+def test_gate_expected_bloque_par_defaut():
     tip = datetime.now(timezone.utc) + timedelta(hours=2)
     info = {
         "fetch_ok": True,
@@ -67,15 +67,14 @@ def test_gate_expected_dans_fenetre():
         "lineup_status": "expected",
         "injuries_fetched": True,
     }
+    with mock.patch.object(sniper, "NBA_LINEUP_ACCEPT_EXPECTED", False):
+        with mock.patch.object(sniper, "NBA_LINEUP_REQUIRE_STARTERS", True):
+            assert sniper.lineups_sont_confirmes_nba(info, tip) is False
+    # Soft explicite : Expected OK dans la fenêtre
     with mock.patch.object(sniper, "NBA_LINEUP_ACCEPT_EXPECTED", True):
         with mock.patch.object(sniper, "NBA_LINEUP_EXPECTED_MINUTES", 720):
             with mock.patch.object(sniper, "NBA_LINEUP_REQUIRE_STARTERS", True):
                 assert sniper.lineups_sont_confirmes_nba(info, tip) is True
-    tip_loin = datetime.now(timezone.utc) + timedelta(hours=14)
-    with mock.patch.object(sniper, "NBA_LINEUP_ACCEPT_EXPECTED", True):
-        with mock.patch.object(sniper, "NBA_LINEUP_EXPECTED_MINUTES", 720):
-            with mock.patch.object(sniper, "NBA_LINEUP_REQUIRE_STARTERS", True):
-                assert sniper.lineups_sont_confirmes_nba(info, tip_loin) is False
 
 
 def test_gate_confirmed_immediat():
@@ -120,7 +119,7 @@ def test_merge_rotowire_espn():
 if __name__ == "__main__":
     for t in (
         test_parse_rotowire_page,
-        test_gate_expected_dans_fenetre,
+        test_gate_expected_bloque_par_defaut,
         test_gate_confirmed_immediat,
         test_merge_rotowire_espn,
     ):
