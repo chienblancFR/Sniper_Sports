@@ -62,6 +62,10 @@ TELEGRAM_COTE_MIN = os.environ.get("NHL_SCRIPT_TELEGRAM_COTE_MIN", "true").strip
 GOALIE_ADJ = os.environ.get("NHL_SCRIPT_GOALIE_ADJ", "true").strip().lower() in (
     "1", "true", "yes", "oui",
 )
+DFO_GOALIES = os.environ.get("NHL_SCRIPT_DFO_GOALIES", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+_DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 EXCLUDE_TEAMS = {
     t.strip().upper()
     for t in os.environ.get("NHL_SCRIPT_EXCLUDE_TEAMS", "UTA").split(",")
@@ -455,15 +459,80 @@ def goalie_delta_p(home: str, away: str, line: float, g_home: str | None, g_away
         return 0.0, ""
 
 
+def _dfo_date_from_start(start_utc: str | None) -> str:
+    """Date Daily Faceoff = jour civil US/Eastern du coup d'envoi."""
+    try:
+        from zoneinfo import ZoneInfo
+        st = datetime.fromisoformat(str(start_utc).replace("Z", "+00:00"))
+        if st.tzinfo is None:
+            st = st.replace(tzinfo=timezone.utc)
+        return st.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:
+        return (start_utc or "")[:10]
+
+
+def fetch_dfo_goalies(date_str: str) -> dict[tuple[str, str], dict]:
+    """Daily Faceoff starting goalies → {(away, home): {g_away, g_home, status}}."""
+    if not DFO_GOALIES or not date_str:
+        return {}
+    if date_str in _DFO_CACHE:
+        return _DFO_CACHE[date_str]
+    url = f"https://www.dailyfaceoff.com/starting-goalies/{date_str}"
+    out: dict[tuple[str, str], dict] = {}
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=25)
+        r.raise_for_status()
+        m = __import__("re").search(
+            r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text
+        )
+        if not m:
+            _log(f"DFO {date_str}: __NEXT_DATA__ absent")
+            _DFO_CACHE[date_str] = out
+            return out
+        games = json.loads(m.group(1)).get("props", {}).get("pageProps", {}).get("data") or []
+        for g in games:
+            away = (g.get("awayTeamAbbreviation") or "").upper()
+            home = (g.get("homeTeamAbbreviation") or "").upper()
+            ga = (g.get("awayGoalieName") or "").strip() or None
+            gh = (g.get("homeGoalieName") or "").strip() or None
+            if not away or not home:
+                continue
+            out[(away, home)] = {
+                "g_away": ga,
+                "g_home": gh,
+                "status_away": g.get("awayNewsStrengthName") or "Unconfirmed",
+                "status_home": g.get("homeNewsStrengthName") or "Unconfirmed",
+            }
+        _log(f"DFO gardiens {date_str}: {len(out)} match(s)")
+    except Exception as e:
+        _log(f"DFO gardiens {date_str}: {e}")
+    _DFO_CACHE[date_str] = out
+    return out
+
+
 def lookup_goalies(game: dict) -> tuple[str | None, str | None, str]:
     """Retourne (gardien_away, gardien_home, note)."""
+    g_ext = g_dom = None
+    src = ""
     try:
         g_ext, g_dom, _, _, src = nhl.get_rosters_avec_fallback(
             game["game_id"], game["away"], game["home"], game.get("start_utc")
         )
-        return g_ext, g_dom, src or ""
     except Exception as e:
-        return None, None, f"erreur gardiens: {e}"
+        src = f"erreur gardiens: {e}"
+    if g_ext and g_dom:
+        return g_ext, g_dom, src or ""
+
+    dfo_day = _dfo_date_from_start(game.get("start_utc"))
+    hit = fetch_dfo_goalies(dfo_day).get((game["away"], game["home"]))
+    if hit and (hit.get("g_away") or hit.get("g_home")):
+        g_ext = g_ext or hit.get("g_away")
+        g_dom = g_dom or hit.get("g_home")
+        note = (
+            f"dfo {hit.get('status_away')}/{hit.get('status_home')}"
+        )
+        return g_ext, g_dom, note
+    return g_ext, g_dom, src or "indisponible"
 
 
 def deja_alerte(key: str) -> bool:
