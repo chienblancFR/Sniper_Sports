@@ -721,6 +721,7 @@ def main() -> int:
             f"{r0['start_utc'][:16]:16} {r0['away']+'@'+r0['home']:12} "
             f"{','.join(r0['signals']):10} {fmt(5.5):>7} {fmt(6.5):>7} {fmt(7.5):>7}"
         )
+        _log(f"  gardiens {r0['goalies']} | {r0.get('goalie_note') or 'source ?'}")
         for r in sorted(rows, key=lambda x: x["line"]):
             cg = r.get("cote_min_gsax") or r.get("cote_min")
             _log(
