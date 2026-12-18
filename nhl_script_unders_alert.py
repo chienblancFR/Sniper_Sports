@@ -1,0 +1,770 @@
+"""
+nhl_script_unders_alert.py — Unders Script Betting (NHL)
+=======================================================
+Chaque run :
+  1) rafraîchit les scores NHL
+  2) met à jour les priors live (hist / 2X)
+  3) scanne le slate (ce soir par défaut)
+  4) calcule côte_min = 1 / (P_match - edge_min)
+  5) envoie Telegram (signaux over×1)
+
+Usage :
+  python nhl_script_unders_alert.py              # ce soir + Telegram
+  python nhl_script_unders_alert.py --dry-run    # pas de Telegram
+  python nhl_script_unders_alert.py --week       # fenêtre multi-jours
+  python nhl_script_unders_alert.py --refresh-saison
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sqlite3
+import sys
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import requests
+
+from config_env import load_project_env
+
+load_project_env("nhl")
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+import nhl_sniper_omega as nhl
+
+DB_PATH = os.environ.get("NHL_SCRIPT_K_DB", os.environ.get("NHL_BT_DB", "backtest_nhl.db"))
+LINES = [
+    float(x.strip())
+    for x in os.environ.get("NHL_SCRIPT_LINES", "5.5,6.5,7.5").split(",")
+    if x.strip()
+]
+K_BY_LINE = {
+    5.5: float(os.environ.get("NHL_SCRIPT_K_5_5", "150")),
+    6.5: float(os.environ.get("NHL_SCRIPT_K_6_5", "100")),
+    7.5: float(os.environ.get("NHL_SCRIPT_K_7_5", "200")),
+}
+EDGE_MIN = float(os.environ.get("NHL_SCRIPT_EDGE_MIN", "0.07"))
+JOURS_AVANCE = int(os.environ.get("NHL_SCRIPT_JOURS_AVANCE", "2"))
+TONIGHT_ONLY = os.environ.get("NHL_SCRIPT_TONIGHT_ONLY", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+TELEGRAM_COTE_MIN = os.environ.get("NHL_SCRIPT_TELEGRAM_COTE_MIN", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+GOALIE_ADJ = os.environ.get("NHL_SCRIPT_GOALIE_ADJ", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+DFO_GOALIES = os.environ.get("NHL_SCRIPT_DFO_GOALIES", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+_DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
+EXCLUDE_TEAMS = {
+    t.strip().upper()
+    for t in os.environ.get("NHL_SCRIPT_EXCLUDE_TEAMS", "UTA").split(",")
+    if t.strip()
+}
+NHL_TEAMS = set(
+    "ANA BOS BUF CGY CAR CHI COL CBJ DAL DET EDM FLA LAK MIN MTL NSH NJD "
+    "NYI NYR OTT PHI PIT SJS SEA STL TBL TOR UTA VAN VGK WPG WSH".split()
+)
+JOURNAL = os.environ.get("NHL_SCRIPT_JOURNAL", "journal_script_unders_nhl.csv")
+MEMOIRE = os.environ.get("NHL_SCRIPT_MEMOIRE", "memoire_script_unders_nhl.txt")
+SEASON_CACHE = Path(os.environ.get("NHL_SCRIPT_SEASON_CACHE", "nhl_script_season_cache.json"))
+PRIORS_LIVE = Path(os.environ.get("NHL_SCRIPT_PRIORS_LIVE", "nhl_script_priors_live.json"))
+PRIORS_CSV = Path(os.environ.get("NHL_SCRIPT_PRIORS_LIVE_CSV", "nhl_script_priors_live.csv"))
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+FINAUX = {"FINAL", "OFF", "OFFICIAL"}
+
+
+def _log(msg: str) -> None:
+    print(f"[script-unders] {msg}")
+
+
+def season_from_date(d: date) -> int:
+    return d.year + 1 if d.month >= 9 else d.year
+
+
+def _pkey(team: str, line: float) -> str:
+    return f"{team}|{line:g}"
+
+
+def _k_for_line(line: float) -> float:
+    return float(K_BY_LINE.get(line, 100.0))
+
+
+def cote_min_requise(p_match: float, edge: float = EDGE_MIN) -> float | None:
+    denom = p_match - edge
+    if denom <= 1e-9:
+        return None
+    return 1.0 / denom
+
+
+def fetch_score_day(day: date) -> list[dict]:
+    url = f"https://api-web.nhle.com/v1/score/{day.isoformat()}"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=20)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        _log(f"fetch score {day}: {e}")
+        return []
+    out = []
+    for g in data.get("games") or []:
+        home = (g.get("homeTeam") or {}).get("abbrev")
+        away = (g.get("awayTeam") or {}).get("abbrev")
+        gh = (g.get("homeTeam") or {}).get("score")
+        ga = (g.get("awayTeam") or {}).get("score")
+        state = (g.get("gameState") or "").upper()
+        start = g.get("startTimeUTC") or ""
+        gid = str(g.get("id") or "")
+        if not home or not away or not gid:
+            continue
+        total = None
+        if state in FINAUX and gh is not None and ga is not None:
+            total = int(gh) + int(ga)
+        out.append(
+            {
+                "game_id": gid,
+                "season": season_from_date(day),
+                "date_utc": start[:10] if start else day.isoformat(),
+                "home": home,
+                "away": away,
+                "total": total,
+                "start_utc": start,
+                "state": state,
+            }
+        )
+    return out
+
+
+def refresh_season_cache(full: bool = False) -> list[dict]:
+    cache = {"last_date": None, "season": None, "games": []}
+    if SEASON_CACHE.is_file():
+        cache = json.loads(SEASON_CACHE.read_text(encoding="utf-8"))
+    by = {g["game_id"]: g for g in cache.get("games") or []}
+    today = datetime.now(timezone.utc).date()
+    if full:
+        start = date(today.year if today.month >= 9 else today.year - 1, 10, 1)
+    else:
+        start = today - timedelta(days=4)
+        if cache.get("last_date"):
+            try:
+                start = min(start, date.fromisoformat(cache["last_date"]) - timedelta(days=1))
+            except Exception:
+                pass
+    added = 0
+    day = start
+    while day <= today:
+        for g in fetch_score_day(day):
+            prev = by.get(g["game_id"])
+            if g["total"] is not None and (prev is None or prev.get("total") is None):
+                added += 1
+            if prev is None or prev.get("total") != g["total"] or prev.get("state") != g["state"]:
+                by[g["game_id"]] = g
+        day += timedelta(days=1)
+    games = sorted(by.values(), key=lambda x: x.get("start_utc") or "")
+    SEASON_CACHE.write_text(
+        json.dumps(
+            {"last_date": today.isoformat(), "season": season_from_date(today), "games": games},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    _log(f"Cache scores : {len(games)} matchs, +{added} nouveaux finis")
+    return [g for g in games if g.get("total") is not None]
+
+
+def load_db_games() -> list[dict]:
+    if not Path(DB_PATH).is_file():
+        return []
+    conn = sqlite3.connect(DB_PATH)
+    out = []
+    for gid, d, h, a, gh, ga in conn.execute(
+        "SELECT game_id, date_utc, home, away, gh, ga FROM nhl_games "
+        "WHERE gh IS NOT NULL AND ga IS NOT NULL"
+    ):
+        dd = (d or "")[:10]
+        try:
+            seas = season_from_date(date.fromisoformat(dd))
+        except Exception:
+            seas = 2027
+        out.append(
+            {
+                "game_id": str(gid),
+                "season": seas,
+                "date_utc": dd,
+                "home": h,
+                "away": a,
+                "total": int(gh) + int(ga),
+                "start_utc": d or dd,
+            }
+        )
+    conn.close()
+    return out
+
+
+def merge_finished(db: list[dict], season: list[dict]) -> list[dict]:
+    by = {g["game_id"]: g for g in db}
+    for g in season:
+        by[g["game_id"]] = g
+    return sorted(by.values(), key=lambda g: g.get("start_utc") or g.get("date_utc") or "")
+
+
+def load_priors_live() -> dict:
+    if not PRIORS_LIVE.is_file():
+        return {"applied_game_ids": [], "priors": {}}
+    return json.loads(PRIORS_LIVE.read_text(encoding="utf-8"))
+
+
+def save_priors_live(live: dict) -> None:
+    PRIORS_LIVE.write_text(json.dumps(live, ensure_ascii=False, indent=2), encoding="utf-8")
+    fields = ["team", "line", "under_succ", "under_n", "under_pct", "twox_succ", "twox_n", "twox_pct"]
+    with PRIORS_CSV.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for key in sorted(live.get("priors") or {}):
+            pr = live["priors"][key]
+            un, us = int(pr.get("under_n") or 0), int(pr.get("under_succ") or 0)
+            tn, ts = int(pr.get("twox_n") or 0), int(pr.get("twox_succ") or 0)
+            w.writerow(
+                {
+                    "team": pr.get("team"),
+                    "line": pr.get("line"),
+                    "under_succ": us,
+                    "under_n": un,
+                    "under_pct": f"{100 * us / un:.2f}%" if un else "",
+                    "twox_succ": ts,
+                    "twox_n": tn,
+                    "twox_pct": f"{100 * ts / tn:.2f}%" if tn else "",
+                }
+            )
+
+
+def update_priors_from_games(live: dict, finished: list[dict]) -> tuple[int, list[dict]]:
+    applied = set(live.get("applied_game_ids") or [])
+    priors = live.setdefault("priors", {})
+    last_over: dict[float, dict[str, bool | None]] = {ln: defaultdict(lambda: None) for ln in LINES}
+    updates = newly = 0
+    new_games: list[dict] = []
+    for g in finished:
+        if g.get("total") is None:
+            continue
+        already = g["game_id"] in applied
+        for line in LINES:
+            is_under = g["total"] < line
+            is_over = not is_under
+            for team in (g["home"], g["away"]):
+                if already:
+                    last_over[line][team] = is_over
+                    continue
+                pr = priors.get(_pkey(team, line))
+                if not pr:
+                    last_over[line][team] = is_over
+                    continue
+                pr["under_n"] = int(pr.get("under_n") or 0) + 1
+                if is_under:
+                    pr["under_succ"] = int(pr.get("under_succ") or 0) + 1
+                prev = last_over[line][team]
+                if prev is True:
+                    pr["twox_n"] = int(pr.get("twox_n") or 0) + 1
+                    if is_over:
+                        pr["twox_succ"] = int(pr.get("twox_succ") or 0) + 1
+                pr["source"] = "seed+live"
+                last_over[line][team] = is_over
+                updates += 1
+        if not already:
+            applied.add(g["game_id"])
+            newly += 1
+            new_games.append(g)
+    live["applied_game_ids"] = sorted(applied)
+    _log(f"Priors : {updates} compteurs MAJ sur {newly} match(s) nouveaux")
+    return newly, new_games
+
+
+def build_sequences(finished: list[dict], line: float) -> dict[str, list[tuple[str, int, bool]]]:
+    seqs: dict[str, list[tuple[str, int, bool]]] = defaultdict(list)
+    for g in finished:
+        if g.get("home") not in NHL_TEAMS or g.get("away") not in NHL_TEAMS:
+            continue
+        und = g["total"] < line
+        seas = g.get("season") or season_from_date(date.fromisoformat(str(g["date_utc"])[:10]))
+        for team in (g["home"], g["away"]):
+            seqs[team].append((g["date_utc"], int(seas), und))
+    return seqs
+
+
+def serie_over(seq: list[tuple[str, int, bool]]) -> int:
+    n = 0
+    for *_rest, und in reversed(seq):
+        if und:
+            break
+        n += 1
+    return n
+
+
+def under_rate(seq, seasons: set[int]) -> tuple[float | None, int]:
+    rows = [u for _d, s, u in seq if s in seasons]
+    if not rows:
+        return None, 0
+    return sum(1 for u in rows if u) / len(rows), len(rows)
+
+
+def twox_rate(seq, seasons: set[int]) -> tuple[float | None, int]:
+    prev = None
+    succ = n = 0
+    for _d, s, und in seq:
+        if s not in seasons:
+            prev = not und
+            continue
+        is_over = not und
+        if prev is True:
+            n += 1
+            if is_over:
+                succ += 1
+        prev = is_over
+    return (succ / n, n) if n else (None, 0)
+
+
+def team_stats(seq, cur_season: int, line: float, team: str, priors: dict) -> dict:
+    hist = {s for _d, s, _u in seq if s < cur_season}
+    uh, _nh = under_rate(seq, hist) if hist else (None, 0)
+    us, ns = under_rate(seq, {cur_season})
+    tw, _n2 = twox_rate(seq, hist if hist else {cur_season})
+    pr = priors.get(_pkey(team, line))
+    if pr:
+        if int(pr.get("under_n") or 0) > 0:
+            uh = pr["under_succ"] / pr["under_n"]
+        if int(pr.get("twox_n") or 0) > 0:
+            tw = pr["twox_succ"] / pr["twox_n"]
+    return {"uh": uh, "us": us, "tw": tw, "ns": ns, "ser": serie_over(seq)}
+
+
+def blend(n: int, k: float, saison: float | None, prior: float | None) -> float | None:
+    if saison is None and prior is None:
+        return None
+    if saison is None:
+        return prior
+    if prior is None or n <= 0:
+        return saison
+    w = n / (n + k)
+    return w * saison + (1.0 - w) * prior
+
+
+def p_signal(st: dict, k: float) -> float | None:
+    if st["tw"] is None:
+        return None
+    return blend(st["ns"], k, st["us"], 1.0 - st["tw"])
+
+
+def p_adversaire(st: dict, k: float) -> float | None:
+    return blend(st["ns"], k, st["us"], st["uh"])
+
+
+def fetch_upcoming(jours: int, tonight_only: bool) -> list[dict]:
+    today = datetime.now(timezone.utc).date()
+    out: list[dict] = []
+    for i in range(jours + 1):
+        for g in fetch_score_day(today + timedelta(days=i)):
+            if g.get("total") is not None:
+                continue
+            if (g.get("state") or "").upper() in FINAUX:
+                continue
+            out.append(g)
+    by = {g["game_id"]: g for g in out}
+    games = sorted(by.values(), key=lambda x: x.get("start_utc") or "")
+    if not tonight_only:
+        return games
+    start_win = datetime(today.year, today.month, today.day, 17, 0, tzinfo=timezone.utc)
+    end_win = start_win + timedelta(hours=13)
+    tonight = []
+    for g in games:
+        try:
+            st = datetime.fromisoformat(g["start_utc"].replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if start_win <= st <= end_win:
+            tonight.append(g)
+    return tonight
+
+
+def _gsax_lookup() -> dict[str, dict]:
+    try:
+        return {g["name"].lower(): g for g in nhl.get_goalie_stats()}
+    except Exception as e:
+        _log(f"GSAx indisponible : {e}")
+        return {}
+
+
+def _match_goalie(name: str | None, by_name: dict[str, dict]) -> dict | None:
+    if not name:
+        return None
+    key = name.strip().lower()
+    if key in by_name:
+        return by_name[key]
+    for n, g in by_name.items():
+        if key in n or n in key:
+            return g
+    return None
+
+
+def goalie_delta_p(home: str, away: str, line: float, g_home: str | None, g_away: str | None) -> tuple[float, str]:
+    """Delta P(under) sniper : gardiens nommés vs moyens. Retourne (delta, note)."""
+    if not GOALIE_ADJ or (not g_home and not g_away):
+        return 0.0, ""
+    by_name = _gsax_lookup()
+    if not by_name:
+        return 0.0, ""
+    gh = _match_goalie(g_home, by_name)
+    ga = _match_goalie(g_away, by_name)
+    if not gh and not ga:
+        return 0.0, f"gardiens non trouvés ({g_away}/{g_home})"
+    try:
+        teams = nhl.get_team_stats()
+        played = nhl.get_teams_played_yesterday() or set()
+        kw = dict(home_is_b2b=home in played, away_is_b2b=away in played)
+        gsax_h = float(gh["gsax_per_60"]) if gh else 0.0
+        gsax_a = float(ga["gsax_per_60"]) if ga else 0.0
+        res = nhl.calculate_master_odds_v4(
+            teams, home, away, home_gsax=gsax_h, away_gsax=gsax_a, **kw
+        )
+        res0 = nhl.calculate_master_odds_v4(
+            teams, home, away, home_gsax=0.0, away_gsax=0.0, **kw
+        )
+        def pcut(r):
+            for k, v in (r.get("prob_under_cuts") or {}).items():
+                if abs(float(k) - line) < 1e-6:
+                    return float(v)
+            return None
+        p, p0 = pcut(res), pcut(res0)
+        if p is None or p0 is None:
+            return 0.0, ""
+        note = (
+            f"GSAx {g_away or '?'}/{g_home or '?'} "
+            f"({ga['gsax_per_60']:+.2f}/{gh['gsax_per_60']:+.2f})"
+            if ga and gh
+            else f"GSAx partiel {g_away or g_home}"
+        )
+        return p - p0, note
+    except Exception as e:
+        _log(f"goalie adj erreur : {e}")
+        return 0.0, ""
+
+
+def _dfo_date_from_start(start_utc: str | None) -> str:
+    """Date Daily Faceoff = jour civil US/Eastern du coup d'envoi."""
+    try:
+        from zoneinfo import ZoneInfo
+        st = datetime.fromisoformat(str(start_utc).replace("Z", "+00:00"))
+        if st.tzinfo is None:
+            st = st.replace(tzinfo=timezone.utc)
+        return st.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:
+        return (start_utc or "")[:10]
+
+
+def fetch_dfo_goalies(date_str: str) -> dict[tuple[str, str], dict]:
+    """Daily Faceoff starting goalies → {(away, home): {g_away, g_home, status}}."""
+    if not DFO_GOALIES or not date_str:
+        return {}
+    if date_str in _DFO_CACHE:
+        return _DFO_CACHE[date_str]
+    url = f"https://www.dailyfaceoff.com/starting-goalies/{date_str}"
+    out: dict[tuple[str, str], dict] = {}
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=25)
+        r.raise_for_status()
+        m = __import__("re").search(
+            r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text
+        )
+        if not m:
+            _log(f"DFO {date_str}: __NEXT_DATA__ absent")
+            _DFO_CACHE[date_str] = out
+            return out
+        games = json.loads(m.group(1)).get("props", {}).get("pageProps", {}).get("data") or []
+        for g in games:
+            away = (g.get("awayTeamAbbreviation") or "").upper()
+            home = (g.get("homeTeamAbbreviation") or "").upper()
+            ga = (g.get("awayGoalieName") or "").strip() or None
+            gh = (g.get("homeGoalieName") or "").strip() or None
+            if not away or not home:
+                continue
+            out[(away, home)] = {
+                "g_away": ga,
+                "g_home": gh,
+                "status_away": g.get("awayNewsStrengthName") or "Unconfirmed",
+                "status_home": g.get("homeNewsStrengthName") or "Unconfirmed",
+            }
+        _log(f"DFO gardiens {date_str}: {len(out)} match(s)")
+    except Exception as e:
+        _log(f"DFO gardiens {date_str}: {e}")
+    _DFO_CACHE[date_str] = out
+    return out
+
+
+def lookup_goalies(game: dict) -> tuple[str | None, str | None, str]:
+    """Retourne (gardien_away, gardien_home, note)."""
+    g_ext = g_dom = None
+    src = ""
+    try:
+        g_ext, g_dom, _, _, src = nhl.get_rosters_avec_fallback(
+            game["game_id"], game["away"], game["home"], game.get("start_utc")
+        )
+    except Exception as e:
+        src = f"erreur gardiens: {e}"
+    if g_ext and g_dom:
+        return g_ext, g_dom, src or ""
+
+    dfo_day = _dfo_date_from_start(game.get("start_utc"))
+    hit = fetch_dfo_goalies(dfo_day).get((game["away"], game["home"]))
+    if hit and (hit.get("g_away") or hit.get("g_home")):
+        g_ext = g_ext or hit.get("g_away")
+        g_dom = g_dom or hit.get("g_home")
+        note = (
+            f"dfo {hit.get('status_away')}/{hit.get('status_home')}"
+        )
+        return g_ext, g_dom, note
+    return g_ext, g_dom, src or "indisponible"
+
+
+def deja_alerte(key: str) -> bool:
+    if not os.path.isfile(MEMOIRE):
+        return False
+    with open(MEMOIRE, encoding="utf-8") as f:
+        return key in f.read()
+
+
+def enregistrer_alerte(key: str) -> None:
+    with open(MEMOIRE, "a", encoding="utf-8") as f:
+        f.write(key + "\n")
+
+
+def envoyer_telegram(msg: str) -> None:
+    token = os.environ.get("TELEGRAM_TOKEN", "")
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if not token or not chat:
+        _log("Telegram absent — message non envoyé")
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat, "text": msg, "parse_mode": "Markdown"},
+            timeout=10,
+        )
+    except Exception as e:
+        _log(f"Telegram erreur : {e}")
+
+
+def append_journal(rows: list[dict]) -> None:
+    path = Path(JOURNAL)
+    existe = path.is_file()
+    fields = [
+        "Date", "ID_Match", "Start", "Home", "Away", "Line", "Signals",
+        "P_Match", "Cote_Min", "Cote_Min_GSAx", "Goalies", "Note",
+    ]
+    with path.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        if not existe:
+            w.writeheader()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        for r in rows:
+            w.writerow({"Date": now, **r})
+
+
+def evaluate(upcoming: list[dict], finished: list[dict], priors: dict) -> list[dict]:
+    cur = season_from_date(datetime.now(timezone.utc).date())
+    results: list[dict] = []
+    goalie_cache: dict[str, tuple[str | None, str | None, str]] = {}
+
+    for g in upcoming:
+        if g["game_id"] not in goalie_cache:
+            goalie_cache[g["game_id"]] = lookup_goalies(g)
+        g_away, g_home, gnote = goalie_cache[g["game_id"]]
+
+        for line in LINES:
+            k = _k_for_line(line)
+            seqs = build_sequences(finished, line)
+            st_h = team_stats(seqs.get(g["home"], []), cur, line, g["home"], priors)
+            st_a = team_stats(seqs.get(g["away"], []), cur, line, g["away"], priors)
+            signals = []
+            if st_a["ser"] == 1 and g["away"] not in EXCLUDE_TEAMS:
+                signals.append(g["away"])
+            if st_h["ser"] == 1 and g["home"] not in EXCLUDE_TEAMS:
+                signals.append(g["home"])
+            if not signals:
+                continue
+
+            home_is = g["home"] in signals
+            away_is = g["away"] in signals
+            if home_is and away_is:
+                ph, pa = p_signal(st_h, k), p_signal(st_a, k)
+                mode = "both_2x"
+            elif home_is:
+                ph, pa = p_signal(st_h, k), p_adversaire(st_a, k)
+                mode = f"signal={g['home']}"
+            else:
+                ph, pa = p_adversaire(st_h, k), p_signal(st_a, k)
+                mode = f"signal={g['away']}"
+            if ph is None or pa is None:
+                continue
+            p_match = min(ph, pa)
+            cmin = cote_min_requise(p_match)
+            delta, gnote2 = goalie_delta_p(g["home"], g["away"], line, g_home, g_away)
+            p_adj = min(0.99, max(0.01, p_match + delta)) if delta else p_match
+            cmin_g = cote_min_requise(p_adj) if delta else cmin
+            results.append(
+                {
+                    "game_id": g["game_id"],
+                    "start_utc": g["start_utc"],
+                    "home": g["home"],
+                    "away": g["away"],
+                    "line": line,
+                    "signals": signals,
+                    "mode": mode,
+                    "p_home": ph,
+                    "p_away": pa,
+                    "p_match": p_match,
+                    "p_adj": p_adj,
+                    "cote_min": cmin,
+                    "cote_min_gsax": cmin_g,
+                    "delta_gsax": delta,
+                    "goalies": f"{g_away or '?'} / {g_home or '?'}",
+                    "goalie_note": (gnote + (" | " + gnote2 if gnote2 else "")).strip(" |"),
+                }
+            )
+    return results
+
+
+def format_telegram(rows_for_game: list[dict]) -> str:
+    r0 = rows_for_game[0]
+    lines = [
+        f"🏒 *Script Unders* — {r0['away']} @ {r0['home']}",
+        f"Signal: `{'+'.join(r0['signals'])}`",
+        f"Gardiens: {r0['goalies']}",
+    ]
+    for r in sorted(rows_for_game, key=lambda x: x["line"]):
+        c0 = f"{r['cote_min']:.3f}" if r["cote_min"] else "n/a"
+        cg = f"{r['cote_min_gsax']:.3f}" if r.get("cote_min_gsax") else c0
+        extra = ""
+        if r.get("delta_gsax"):
+            extra = f" → *{cg}* (+GSAx)"
+        lines.append(
+            f"Under *{r['line']}* : côte min `{c0}`{extra} "
+            f"(Pmin {r['p_match']:.1%})"
+        )
+    lines.append("_Joue si book ≥ côte min_")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Alertes unders NHL Script Betting")
+    parser.add_argument("--dry-run", action="store_true", help="Pas de Telegram")
+    parser.add_argument("--week", action="store_true", help="Fenêtre multi-jours (pas seulement ce soir)")
+    parser.add_argument("--refresh-saison", action="store_true", help="Recharge large des scores")
+    parser.add_argument("--jours", type=int, default=JOURS_AVANCE)
+    args = parser.parse_args()
+
+    tonight_only = TONIGHT_ONLY and not args.week
+    _log(f"Lignes={LINES} edge={EDGE_MIN:.0%} exclude={sorted(EXCLUDE_TEAMS)} tonight_only={tonight_only}")
+
+    season = refresh_season_cache(full=args.refresh_saison)
+    finished = merge_finished(load_db_games(), season)
+    live = load_priors_live()
+    if not live.get("priors"):
+        _log("Pas de priors live — importe d'abord les pastes Script Betting")
+        return 1
+    newly, new_games = update_priors_from_games(live, finished)
+    save_priors_live(live)
+    if new_games:
+        for g in new_games:
+            _log(f"  + {str(g.get('start_utc'))[:16]} {g['away']}@{g['home']} total={g['total']}")
+
+    upcoming = fetch_upcoming(args.jours, tonight_only=tonight_only)
+    _log(f"Upcoming : {len(upcoming)} match(s)")
+    for g in upcoming:
+        _log(f"  {g['start_utc'][:16]} {g['away']}@{g['home']}")
+
+    results = evaluate(upcoming, finished, live["priors"])
+    if not results:
+        _log("Aucun signal over×1 ce soir")
+        if TELEGRAM_COTE_MIN and not args.dry_run:
+            # optional quiet — no spam when empty
+            pass
+        return 0
+
+    # console table
+    by_game: dict[str, list[dict]] = defaultdict(list)
+    for r in results:
+        by_game[r["game_id"]].append(r)
+
+    _log("Signaux + côtes min :")
+    print(f"{'Start':16} {'Match':12} {'Signal':10} {'U5.5':>7} {'U6.5':>7} {'U7.5':>7}")
+    for gid, rows in sorted(by_game.items(), key=lambda kv: kv[1][0]["start_utc"]):
+        r0 = rows[0]
+        cells = {r["line"]: r for r in rows}
+
+        def fmt(line):
+            r = cells.get(line)
+            if not r or not r.get("cote_min_gsax"):
+                return "—"
+            return f"{r['cote_min_gsax']:.3f}"
+
+        print(
+            f"{r0['start_utc'][:16]:16} {r0['away']+'@'+r0['home']:12} "
+            f"{','.join(r0['signals']):10} {fmt(5.5):>7} {fmt(6.5):>7} {fmt(7.5):>7}"
+        )
+        _log(f"  gardiens {r0['goalies']} | {r0.get('goalie_note') or 'source ?'}")
+        for r in sorted(rows, key=lambda x: x["line"]):
+            cg = r.get("cote_min_gsax") or r.get("cote_min")
+            _log(
+                f"  U{r['line']} signal={'+'.join(r['signals'])} "
+                f"Pmin={r['p_match']:.1%} cote_min={r['cote_min']:.3f}"
+                + (f" → {cg:.3f} (+GSAx {r['delta_gsax']:+.1%})" if r.get("delta_gsax") else "")
+            )
+
+    append_journal(
+        [
+            {
+                "ID_Match": r["game_id"],
+                "Start": r["start_utc"],
+                "Home": r["home"],
+                "Away": r["away"],
+                "Line": r["line"],
+                "Signals": "+".join(r["signals"]),
+                "P_Match": f"{r['p_match']:.4f}",
+                "Cote_Min": f"{r['cote_min']:.3f}" if r["cote_min"] else "",
+                "Cote_Min_GSAx": f"{r['cote_min_gsax']:.3f}" if r.get("cote_min_gsax") else "",
+                "Goalies": r["goalies"],
+                "Note": r.get("goalie_note", ""),
+            }
+            for r in results
+        ]
+    )
+
+    if TELEGRAM_COTE_MIN:
+        for gid, rows in by_game.items():
+            key = f"{gid}|script-unders"
+            if deja_alerte(key):
+                _log(f"Déjà alerté : {key}")
+                continue
+            msg = format_telegram(rows)
+            if args.dry_run:
+                _log("DRY-RUN Telegram:\n" + msg)
+            else:
+                envoyer_telegram(msg)
+                enregistrer_alerte(key)
+                _log(f"Telegram envoyé : {key}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
