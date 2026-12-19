@@ -6,7 +6,8 @@ Chaque run :
   2) met à jour les priors live (hist / 2X)
   3) scanne le slate (ce soir par défaut)
   4) calcule côte_min = 1 / (P_match - edge_min)
-  5) envoie Telegram (signaux over×1)
+  5) compare Pinnacle U5.5 / U6.5 / U7.5 à la côte min GSAx
+  6) envoie Telegram (signaux over×1)
 
 Usage :
   python nhl_script_unders_alert.py              # ce soir + Telegram
@@ -63,6 +64,9 @@ GOALIE_ADJ = os.environ.get("NHL_SCRIPT_GOALIE_ADJ", "true").strip().lower() in 
     "1", "true", "yes", "oui",
 )
 DFO_GOALIES = os.environ.get("NHL_SCRIPT_DFO_GOALIES", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+PINNACLE = os.environ.get("NHL_SCRIPT_PINNACLE", "true").strip().lower() in (
     "1", "true", "yes", "oui",
 )
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
@@ -535,6 +539,171 @@ def lookup_goalies(game: dict) -> tuple[str | None, str | None, str]:
     return g_ext, g_dom, src or "indisponible"
 
 
+def _parse_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        st = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if st.tzinfo is None:
+        st = st.replace(tzinfo=timezone.utc)
+    return st
+
+
+def _unders_from_markets(markets: list | None) -> dict[float, float]:
+    out: dict[float, float] = {}
+    for market in markets or []:
+        if market.get("key") not in ("totals", "alternate_totals"):
+            continue
+        for outcome in market.get("outcomes") or []:
+            if str(outcome.get("name") or "").lower() != "under":
+                continue
+            try:
+                out[float(outcome["point"])] = float(outcome["price"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+def _pinnacle_book(event: dict) -> dict | None:
+    return next(
+        (b for b in event.get("bookmakers") or [] if b.get("key") == "pinnacle"),
+        None,
+    )
+
+
+def fetch_pinnacle_board() -> list[dict]:
+    """Une requête totals Pinnacle pour le slate NHL. Les alternates sont chargées ensuite."""
+    if not PINNACLE:
+        _log("Pinnacle désactivé (NHL_SCRIPT_PINNACLE=false)")
+        return []
+    key = os.environ.get("API_ODDS_KEY", "")
+    if not key:
+        _log("API_ODDS_KEY absente — pas de comparaison Pinnacle")
+        return []
+    try:
+        r = requests.get(
+            "https://api.the-odds-api.com/v4/sports/icehockey_nhl/odds/",
+            params={
+                "apiKey": key,
+                "regions": "eu",
+                "markets": "totals",
+                "bookmakers": "pinnacle",
+                "oddsFormat": "decimal",
+            },
+            timeout=20,
+        )
+        if r.status_code != 200:
+            _log(f"Pinnacle HTTP {r.status_code}")
+            return []
+        board = []
+        for ev in r.json() or []:
+            pin = _pinnacle_book(ev)
+            board.append(
+                {
+                    "id": ev.get("id"),
+                    "away": ev.get("away_team") or "",
+                    "home": ev.get("home_team") or "",
+                    "commence": ev.get("commence_time") or "",
+                    "pinnacle": bool(pin),
+                    "unders": _unders_from_markets(pin.get("markets") if pin else []),
+                    "alts_loaded": False,
+                }
+            )
+        _log(f"Pinnacle slate : {len(board)} match(s)")
+        if not board:
+            _log("Pinnacle : aucun match renvoyé")
+        return board
+    except Exception as e:
+        _log(f"Pinnacle erreur : {e}")
+        return []
+
+
+def _event_matches(ev: dict, game: dict) -> bool:
+    away_ok = ev.get("away") in set(nhl._noms_odds_pour_equipe(game["away"]))
+    home_ok = ev.get("home") in set(nhl._noms_odds_pour_equipe(game["home"]))
+    if not away_ok:
+        away_ok = nhl._nom_odds_vers_primaire(ev.get("away") or "") == nhl.NHL_TEAMS_MAPPING.get(game["away"])
+    if not home_ok:
+        home_ok = nhl._nom_odds_vers_primaire(ev.get("home") or "") == nhl.NHL_TEAMS_MAPPING.get(game["home"])
+    if not (away_ok and home_ok):
+        return False
+    st = _parse_utc(game.get("start_utc"))
+    ct = _parse_utc(ev.get("commence"))
+    if st and ct and abs((st - ct).total_seconds()) > 3 * 3600:
+        return False
+    return True
+
+
+def load_pinnacle_alternates(ev: dict) -> None:
+    if ev.get("alts_loaded") or not ev.get("id") or not ev.get("pinnacle"):
+        return
+    key = os.environ.get("API_ODDS_KEY", "")
+    ev["alts_loaded"] = True
+    if not key:
+        return
+    try:
+        r = requests.get(
+            f"https://api.the-odds-api.com/v4/sports/icehockey_nhl/events/{ev['id']}/odds",
+            params={
+                "apiKey": key,
+                "regions": "eu",
+                "markets": "alternate_totals",
+                "bookmakers": "pinnacle",
+                "oddsFormat": "decimal",
+            },
+            timeout=20,
+        )
+        if r.status_code != 200:
+            _log(f"Pinnacle alternates HTTP {r.status_code} {ev.get('away')}@{ev.get('home')}")
+            return
+        pin = _pinnacle_book(r.json() or {})
+        if not pin:
+            _log(f"Pinnacle alternates absents {ev.get('away')}@{ev.get('home')}")
+            return
+        ev["unders"].update(_unders_from_markets(pin.get("markets")))
+    except Exception as e:
+        _log(f"Pinnacle alternates erreur {ev.get('away')}@{ev.get('home')}: {e}")
+
+
+def attach_pinnacle(results: list[dict]) -> None:
+    """Ajoute cote Pinnacle et verdict jouable (book ≥ côte min GSAx)."""
+    board = fetch_pinnacle_board()
+    by_game: dict[str, list[dict]] = defaultdict(list)
+    for row in results:
+        by_game[row["game_id"]].append(row)
+
+    for rows in by_game.values():
+        game = rows[0]
+        hit = next((ev for ev in board if _event_matches(ev, game)), None)
+        if hit:
+            load_pinnacle_alternates(hit)
+        for row in rows:
+            ref = row.get("cote_min_gsax") or row.get("cote_min")
+            price = None
+            note = "Pinnacle indisponible"
+            if not PINNACLE:
+                note = "Pinnacle désactivé"
+            elif hit is None:
+                note = "Pinnacle match introuvable"
+            elif not hit.get("pinnacle"):
+                note = "Pinnacle absent"
+            else:
+                price = (hit.get("unders") or {}).get(float(row["line"]))
+                if price is None:
+                    note = "Pinnacle ligne absente"
+                elif ref is None:
+                    note = "côte min indisponible"
+                elif price + 1e-9 >= float(ref):
+                    note = "jouable"
+                else:
+                    note = "sous la côte min"
+            row["pinnacle"] = price
+            row["pinnacle_note"] = note
+            row["playable"] = note == "jouable"
+
+
 def deja_alerte(key: str) -> bool:
     if not os.path.isfile(MEMOIRE):
         return False
@@ -656,11 +825,15 @@ def format_telegram(rows_for_game: list[dict]) -> str:
         extra = ""
         if r.get("delta_gsax"):
             extra = f" → *{cg}* (+GSAx)"
+        pin = r.get("pinnacle")
+        pin_txt = f"{pin:.3f}" if pin is not None else "n/a"
+        verdict = r.get("pinnacle_note") or "Pinnacle n/a"
         lines.append(
             f"Under *{r['line']}* : côte min `{c0}`{extra} "
+            f"| Pinnacle `{pin_txt}` *{verdict}* "
             f"(Pmin {r['p_match']:.1%})"
         )
-    lines.append("_Joue si book ≥ côte min_")
+    lines.append("_Joue si Pinnacle ≥ côte min_")
     return "\n".join(lines)
 
 
@@ -693,6 +866,8 @@ def main() -> int:
         _log(f"  {g['start_utc'][:16]} {g['away']}@{g['home']}")
 
     results = evaluate(upcoming, finished, live["priors"])
+    if results:
+        attach_pinnacle(results)
     if not results:
         _log("Aucun signal over×1 ce soir")
         if TELEGRAM_COTE_MIN and not args.dry_run:
@@ -724,10 +899,13 @@ def main() -> int:
         _log(f"  gardiens {r0['goalies']} | {r0.get('goalie_note') or 'source ?'}")
         for r in sorted(rows, key=lambda x: x["line"]):
             cg = r.get("cote_min_gsax") or r.get("cote_min")
+            pin = r.get("pinnacle")
+            pin_txt = f"{pin:.3f}" if pin is not None else "n/a"
             _log(
                 f"  U{r['line']} signal={'+'.join(r['signals'])} "
                 f"Pmin={r['p_match']:.1%} cote_min={r['cote_min']:.3f}"
                 + (f" → {cg:.3f} (+GSAx {r['delta_gsax']:+.1%})" if r.get("delta_gsax") else "")
+                + f" | Pinnacle {pin_txt} | {r.get('pinnacle_note') or 'n/a'}"
             )
 
     append_journal(
@@ -743,7 +921,14 @@ def main() -> int:
                 "Cote_Min": f"{r['cote_min']:.3f}" if r["cote_min"] else "",
                 "Cote_Min_GSAx": f"{r['cote_min_gsax']:.3f}" if r.get("cote_min_gsax") else "",
                 "Goalies": r["goalies"],
-                "Note": r.get("goalie_note", ""),
+                "Note": (
+                    (r.get("goalie_note") or "")
+                    + (
+                        f" | Pinnacle {r['pinnacle']:.3f} {r.get('pinnacle_note')}"
+                        if r.get("pinnacle") is not None
+                        else f" | {r.get('pinnacle_note') or 'Pinnacle n/a'}"
+                    )
+                ).strip(" |"),
             }
             for r in results
         ]
