@@ -69,6 +69,7 @@ DFO_GOALIES = os.environ.get("NHL_SCRIPT_DFO_GOALIES", "true").strip().lower() i
 PINNACLE = os.environ.get("NHL_SCRIPT_PINNACLE", "true").strip().lower() in (
     "1", "true", "yes", "oui",
 )
+GSAX_MIN_GP = int(os.environ.get("NHL_SCRIPT_GSAX_MIN_GP", "8"))
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 EXCLUDE_TEAMS = {
     t.strip().upper()
@@ -451,16 +452,38 @@ def goalie_delta_p(home: str, away: str, line: float, g_home: str | None, g_away
         p, p0 = pcut(res), pcut(res0)
         if p is None or p0 is None:
             return 0.0, ""
-        note = (
-            f"GSAx {g_away or '?'}/{g_home or '?'} "
-            f"({ga['gsax_per_60']:+.2f}/{gh['gsax_per_60']:+.2f})"
-            if ga and gh
-            else f"GSAx partiel {g_away or g_home}"
-        )
+        if ga and gh:
+            note = (
+                f"GSAx {g_away}/{g_home} "
+                f"({ga['gsax_per_60']:+.2f}/{gh['gsax_per_60']:+.2f})"
+            )
+        else:
+            missing = g_away if not ga else g_home
+            note = f"GSAx absent {missing}"
         return p - p0, note
     except Exception as e:
         _log(f"goalie adj erreur : {e}")
         return 0.0, ""
+
+
+def gsax_sample_note(g_away: str | None, g_home: str | None) -> str:
+    """Vide si les deux gardiens ont assez de matchs NHL cette saison."""
+    by_name = _gsax_lookup()
+    problems = []
+    for label, name in (("ext", g_away), ("dom", g_home)):
+        if not name:
+            problems.append(f"{label} gardien inconnu")
+            continue
+        hit = _match_goalie(name, by_name) if by_name else None
+        if not hit:
+            problems.append(f"{name} GSAx absent")
+            continue
+        gp = int(hit.get("games_played") or 0)
+        if gp < GSAX_MIN_GP:
+            problems.append(f"{name} {gp} GP < {GSAX_MIN_GP}")
+    if not problems:
+        return ""
+    return "échantillon GSAx insuffisant : " + ", ".join(problems)
 
 
 def _dfo_date_from_start(start_utc: str | None) -> str:
@@ -695,10 +718,14 @@ def attach_pinnacle(results: list[dict]) -> None:
                     note = "Pinnacle ligne absente"
                 elif ref is None:
                     note = "côte min indisponible"
+                elif row.get("gsax_skip"):
+                    note = row["gsax_skip"]
                 elif price + 1e-9 >= float(ref):
                     note = "jouable"
                 else:
                     note = "sous la côte min"
+            if row.get("gsax_skip"):
+                note = row["gsax_skip"]
             row["pinnacle"] = price
             row["pinnacle_note"] = note
             row["playable"] = note == "jouable"
@@ -807,6 +834,7 @@ def evaluate(upcoming: list[dict], finished: list[dict], priors: dict) -> list[d
                     "delta_gsax": delta,
                     "goalies": f"{g_away or '?'} / {g_home or '?'}",
                     "goalie_note": (gnote + (" | " + gnote2 if gnote2 else "")).strip(" |"),
+                    "gsax_skip": gsax_sample_note(g_away, g_home),
                 }
             )
     return results
@@ -833,7 +861,7 @@ def format_telegram(rows_for_game: list[dict]) -> str:
             f"| Pinnacle `{pin_txt}` *{verdict}* "
             f"(Pmin {r['p_match']:.1%})"
         )
-    lines.append("_Joue si Pinnacle ≥ côte min_")
+    lines.append("_Joue si Pinnacle ≥ côte min et GSAx des deux gardiens suffisant_")
     return "\n".join(lines)
 
 
@@ -896,7 +924,11 @@ def main() -> int:
             f"{r0['start_utc'][:16]:16} {r0['away']+'@'+r0['home']:12} "
             f"{','.join(r0['signals']):10} {fmt(5.5):>7} {fmt(6.5):>7} {fmt(7.5):>7}"
         )
-        _log(f"  gardiens {r0['goalies']} | {r0.get('goalie_note') or 'source ?'}")
+        skip = r0.get("gsax_skip") or ""
+        _log(
+            f"  gardiens {r0['goalies']} | {r0.get('goalie_note') or 'source ?'}"
+            + (f" | {skip}" if skip else "")
+        )
         for r in sorted(rows, key=lambda x: x["line"]):
             cg = r.get("cote_min_gsax") or r.get("cote_min")
             pin = r.get("pinnacle")
