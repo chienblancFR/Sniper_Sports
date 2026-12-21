@@ -1627,7 +1627,29 @@ CHAMPIONNATS = [
     {"nom": "🇫🇷 Ligue 2", "id": 62, "key": "soccer_france_ligue_two", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 3, "rel": 17},
     {"nom": "🇩🇪 Bundesliga 2", "id": 79, "key": "soccer_germany_bundesliga2", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 3, "rel": 16},
     {"nom": "🇸🇦 Pro League", "id": 307, "key": "soccer_saudi_arabia_pro_league", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 4, "rel": 16},
+    # Sous-ligues (cotations Pinnacle moins affûtées)
+    {"nom": "🏴󠁧󠁢󠁥󠁮󠁧󠁿 League One", "id": 41, "key": "soccer_england_league1", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 6, "rel": 21},
+    {"nom": "🏴󠁧󠁢󠁥󠁮󠁧󠁿 League Two", "id": 42, "key": "soccer_england_league2", "ev_min": 0.05, "ev_max": 0.15, "c1": 3, "euro": 7, "rel": 23},
+    {"nom": "🇩🇪 3. Liga", "id": 80, "key": "soccer_germany_liga3", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 3, "rel": 17},
+    {"nom": "🇬🇷 Superleague Grèce", "id": 197, "key": "soccer_greece_super_league", "ev_min": 0.05, "ev_max": 0.15, "c1": 1, "euro": 4, "rel": 13},
+    {"nom": "🇦🇺 A-League", "id": 188, "key": "soccer_australia_aleague", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 6, "rel": 99},
+    {"nom": "🇧🇷 Série B Brésil", "id": 72, "key": "soccer_brazil_serie_b", "ev_min": 0.05, "ev_max": 0.15, "c1": 4, "euro": 4, "rel": 17},
+    {"nom": "🇸🇪 Superettan", "id": 114, "key": "soccer_sweden_superettan", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 3, "rel": 14},
+    {"nom": "🇫🇮 Veikkausliiga", "id": 244, "key": "soccer_finland_veikkausliiga", "ev_min": 0.05, "ev_max": 0.15, "c1": 1, "euro": 3, "rel": 11},
+    {"nom": "🇮🇪 Premier Division Irlande", "id": 357, "key": "soccer_league_of_ireland", "ev_min": 0.05, "ev_max": 0.15, "c1": 1, "euro": 4, "rel": 9},
+    {"nom": "🇯🇵 J1 League", "id": 98, "key": "soccer_japan_j_league", "ev_min": 0.05, "ev_max": 0.15, "c1": 3, "euro": 3, "rel": 18},
+    {"nom": "🇰🇷 K League 1", "id": 292, "key": "soccer_korea_kleague1", "ev_min": 0.05, "ev_max": 0.15, "c1": 3, "euro": 4, "rel": 11},
+    {"nom": "🇦🇷 Liga Profesional Argentine", "id": 128, "key": "soccer_argentina_primera_division", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 8, "rel": 99},
+    {"nom": "🇨🇱 Primera División Chili", "id": 265, "key": "soccer_chile_campeonato", "ev_min": 0.05, "ev_max": 0.15, "c1": 2, "euro": 6, "rel": 15},
+    {"nom": "🇲🇽 Liga MX", "id": 262, "key": "soccer_mexico_ligamx", "ev_min": 0.05, "ev_max": 0.15, "c1": 4, "euro": 10, "rel": 99},
 ]
+
+# Saison API = année civile (printemps → automne)
+LIGUES_ANNEE_CIVILE = {71, 113, 253, 103, 72, 114, 244, 357, 292, 128, 265}
+# Saison API = année de fin (J1 depuis 2026 : saison 2027 = août 2026 → juin 2027)
+LIGUES_SAISON_ANNEE_FIN = {98}
+# Ligues sans trêve juin-juillet (pas de skip « off-season »)
+LIGUES_SANS_PAUSE_ETE = LIGUES_ANNEE_CIVILE | LIGUES_SAISON_ANNEE_FIN | {207, 218, 119, 106, 188, 262}
 
 URL_FOOTBALL = "https://v3.football.api-sports.io"
 HEADERS_FB = {"x-apisports-key": API_FOOTBALL_KEY, "v": "3"}
@@ -1870,7 +1892,8 @@ _PARIS_LOG_EXPORT_SQL = """
         lambda_dom        AS Lambda_Dom,
         lambda_ext        AS Lambda_Ext,
         tier              AS Tier,
-        version_modele    AS Version_Modele
+        version_modele    AS Version_Modele,
+        event_id          AS Event_ID
     FROM paris_log
     ORDER BY timestamp DESC
 """
@@ -1901,7 +1924,7 @@ def publier_historique_dashboard(csv_path: str | None = None):
             ftp.cwd(remote_dir)
             with open(csv_path, "rb") as f:
                 ftp.storbinary(f"STOR {remote_name}", f)
-        log_info(f"📤 historique_sniper.csv uploadé → {ftp_host}{remote_dir}/{remote_name}")
+        log_info(f"📤 {remote_name} uploadé → {ftp_host}{remote_dir}/{remote_name}")
     except Exception as e:
         log_info(f"⚠️ Upload FTP historique foot échoué : {e}")
 
@@ -1918,6 +1941,49 @@ def _miroir_csv_legacy(csv_path: str) -> None:
         log_info(f"📄 CSV copié (static legacy) → {legacy}")
     except OSError as e:
         log_info(f"⚠️ Copie CSV legacy échouée : {e}")
+
+
+SNAPSHOTS_CSV_NOM = "snapshots_foot.csv"
+FOOT_SNAPSHOTS_EXPORT_JOURS = float(os.environ.get("FOOT_SNAPSHOTS_EXPORT_JOURS", "7"))
+FOOT_SNAPSHOTS_EXPORT_MIN = float(os.environ.get("FOOT_SNAPSHOTS_EXPORT_MIN", "60"))
+_dernier_export_snapshots = 0.0
+
+
+async def exporter_snapshots_csv(force: bool = False) -> int:
+    """Exporte les snapshots Pinnacle récents (explorateur de mouvements du dashboard).
+    Throttlé à FOOT_SNAPSHOTS_EXPORT_MIN ; 0 jour = désactivé."""
+    global _dernier_export_snapshots
+    if not FOOT_SNAPSHOTS_ACTIF or FOOT_SNAPSHOTS_EXPORT_JOURS <= 0:
+        return 0
+    now = time.monotonic()
+    if not force and _dernier_export_snapshots and now - _dernier_export_snapshots < FOOT_SNAPSHOTS_EXPORT_MIN * 60:
+        return 0
+    _dernier_export_snapshots = now
+    depuis = _iso_utc(datetime.now(timezone.utc) - timedelta(days=FOOT_SNAPSHOTS_EXPORT_JOURS))
+    async with db_lock:
+        async with db_conn.execute(
+            """SELECT s.event_id AS Event_ID, e.ligue AS Ligue, e.ligue_id AS Ligue_ID,
+                      e.home AS Equipe_Dom, e.away AS Equipe_Ext, e.kickoff AS Kickoff,
+                      s.market AS Marche, s.selection AS Selection, s.line AS Ligne,
+                      s.price AS Cote, s.ts AS Ts, s.heures_avant_ko AS Heures_Avant_KO,
+                      s.is_opening AS Ouverture
+               FROM odds_snapshots s JOIN odds_events e ON e.event_id = s.event_id
+               WHERE e.kickoff >= ?
+               ORDER BY s.event_id, s.market, s.selection, s.line, s.ts""",
+            (depuis,),
+        ) as cur:
+            rows = await cur.fetchall()
+            colonnes = [d[0] for d in cur.description]
+    csv_path = os.path.join(os.path.dirname(_chemin_historique_csv()) or ".", SNAPSHOTS_CSV_NOM)
+    tmp = csv_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(colonnes)
+        w.writerows(rows)
+    os.replace(tmp, csv_path)
+    publier_historique_dashboard(csv_path)
+    logging.info(f"[SNAP] export {len(rows)} snapshot(s) → {csv_path}")
+    return len(rows)
 
 
 async def exporter_historique_csv():
@@ -2046,29 +2112,34 @@ async def _multiplicateur_kelly_brier_foot() -> float:
     return mult
 
 
+def _ligue_id_par_nom(nom_ligue: str):
+    for lg in CHAMPIONNATS:
+        if lg["nom"] == nom_ligue:
+            return lg["id"]
+    for lg in CHAMPIONNATS:
+        if lg["nom"] in nom_ligue:
+            return lg["id"]
+    return None
+
+
 def obtenir_saison_api(nom_ligue):
     now = datetime.now()
-    annee_actuelle = now.year
-    mois_actuel = now.month
-
-    # Ligues estivales (calendrier Printemps→Automne, saison = année civile)
-    ligues_estivales = ["Série A Brésil", "Allsvenskan", "MLS", "Eliteserien"]
-    if any(mot in nom_ligue for mot in ligues_estivales):
-        return annee_actuelle
-
-    # Ligues Européennes (calendrier Hivernal : Août → Mai)
-    # En juin-juillet : saison précédente terminée, nouvelle pas encore commencée
-    if mois_actuel < 7:
-        return annee_actuelle - 1
-    else:
-        return annee_actuelle
+    lid = _ligue_id_par_nom(nom_ligue)
+    if lid in LIGUES_ANNEE_CIVILE:
+        return now.year
+    if lid in LIGUES_SAISON_ANNEE_FIN:
+        return now.year + 1 if now.month >= 7 else now.year
+    # Calendrier hivernal (août → mai) ; en juin-juillet la saison précédente reste la référence
+    return now.year - 1 if now.month < 7 else now.year
 
 
 def _debut_saison_iso(nom_ligue: str, saison: int) -> str:
     """Borne basse kickoff/timestamp pour compter les AH d'une saison API."""
-    ligues_estivales = ["Série A Brésil", "Allsvenskan", "MLS", "Eliteserien"]
-    if any(mot in nom_ligue for mot in ligues_estivales):
+    lid = _ligue_id_par_nom(nom_ligue)
+    if lid in LIGUES_ANNEE_CIVILE:
         return f"{saison}-01-01"
+    if lid in LIGUES_SAISON_ANNEE_FIN:
+        return f"{saison - 1}-07-01"
     return f"{saison}-07-01"
 
 
@@ -4090,15 +4161,7 @@ async def actualiser_stats_ligue(session, ligue_cfg, season):
         return cache_standings[cle]['data']
 
     mois = datetime.now().month
-    is_euro = not any(
-        mot in ligue_cfg['nom']
-        for mot in [
-            "Brésil", "Allsvenskan", "MLS", "Eliteserien",
-            "Super League", "Bundesliga AT", "Superliga", "Ekstraklasa",
-            "A-League", "Superettan", "Veikkausliiga", "Irlande", "J1", "K League",
-            "Argentine", "Chili", "Liga MX",
-        ]
-    )
+    is_euro = ligue_cfg['id'] not in LIGUES_SANS_PAUSE_ETE
     if is_euro and mois in (6, 7):
         log_info(f"💤 {ligue_cfg['nom']} : off-season. Ignorée jusqu'en août.")
         return None
@@ -4369,9 +4432,30 @@ def nettoyer_caches_memoire():
              f"{len(cles_standings_a_supprimer)} ligues, "
              f"{len(cles_rho)} ρ et {len(cles_dc)} DC params purgés.")
 
+_SPORTS_ACTIFS: dict = {"ts": 0.0, "keys": None}
+_SPORTS_ACTIFS_TTL_S = 3600.0
+
+
+async def ligue_active_odds_api(session, sport_key: str) -> bool:
+    """Ligue en saison selon /v4/sports (endpoint gratuit, rafraîchi toutes les heures).
+    En cas d'échec de l'appel, on considère la ligue active (pas de faux négatif)."""
+    now = time.monotonic()
+    if _SPORTS_ACTIFS["keys"] is None or now - _SPORTS_ACTIFS["ts"] > _SPORTS_ACTIFS_TTL_S:
+        data = await fetch_async(session, f"https://api.the-odds-api.com/v4/sports/?apiKey={API_ODDS_KEY}")
+        if isinstance(data, list) and data:
+            _SPORTS_ACTIFS["keys"] = {d.get("key") for d in data if d.get("active")}
+            _SPORTS_ACTIFS["ts"] = now
+        elif _SPORTS_ACTIFS["keys"] is None:
+            return True
+    return sport_key in _SPORTS_ACTIFS["keys"]
+
+
 async def traiter_une_ligue(session, ligue) -> int:
     """Traite une ligue : récupère stats, cotes et matchs, lance les analyses.
     Retourne le nombre de matchs trouvés dans la fenêtre 7 jours."""
+    if not await ligue_active_odds_api(session, ligue['key']):
+        logging.info(f"[INACTIVE] {ligue['nom']} : hors saison côté Odds API — ignorée")
+        return 0
     saison_correcte = obtenir_saison_api(ligue['nom'])
     log_info(f"⌛ Analyse : {ligue['nom']} (Saison API: {saison_correcte})...")
 
@@ -5048,6 +5132,10 @@ async def lancer_scan_global_async() -> int:
             logging.info(f"[SKIPS] {n_skips} ligne(s) journal mises à jour")
         await exporter_historique_csv()
         publier_skips(FICHIER_SKIPS_FOOT)
+        try:
+            await exporter_snapshots_csv()
+        except Exception as e:
+            log_info(f"⚠️ Export snapshots échoué : {e}")
 
         if FOOT_CLV_DOUBLE_PASS:
             n_clv = await tracker_clv_async(session)

@@ -216,12 +216,14 @@ SAISONS_BACKTEST = [2021, 2022, 2023, 2024]   # 2021 = 2021-22 (ligues hivernale
 SAISONS_EUROPE_EXTRA = [2025]       # 2025 = 2025-26 — collectée en plus pour l'Europe
 
 # Ligues calendrier estival (saison = année civile) — hors lot EU 2025-26 par défaut
-LIGUES_ESTIVALES = {71, 113, 253, 103}  # Brésil, Allsvenskan, MLS, Eliteserien
+# J1 (98) : saisons 2021-2025 en année civile ; à partir de 2027 la saison API suit l'année de fin
+LIGUES_ESTIVALES = {71, 113, 253, 103, 72, 114, 244, 357, 98, 292, 128, 265}
 
 # Championnats européens (calendrier hivernal) — reçoivent SAISONS_EUROPE_EXTRA
 LIGUES_EUROPEENNES = {
     140, 78, 88, 135, 94, 203, 61, 141, 39, 40, 144, 136, 207,
     218, 119, 179, 106, 62, 79, 307,
+    41, 42, 80, 197, 188, 262,
 }
 
 # Preset P1 — réduction volume AH (live + backtest : EV max 9% + tier ; cap optionnel via --max-ah-ligue-saison)
@@ -254,6 +256,20 @@ CHAMPIONNATS = [
     {"nom": "Ligue 2",          "id": 62,  "key": "soccer_france_ligue_two",          "c1": 2,  "euro": 3,  "rel": 17, "ev_min": 0.05, "ev_max": 0.15},
     {"nom": "Bundesliga 2",     "id": 79,  "key": "soccer_germany_bundesliga2",       "c1": 2,  "euro": 3,  "rel": 16, "ev_min": 0.05, "ev_max": 0.15},
     {"nom": "Pro League",       "id": 307, "key": "soccer_saudi_arabia_pro_league",   "c1": 2,  "euro": 4,  "rel": 16, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "League One",       "id": 41,  "key": "soccer_england_league1",           "c1": 2,  "euro": 6,  "rel": 21, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "League Two",       "id": 42,  "key": "soccer_england_league2",           "c1": 3,  "euro": 7,  "rel": 23, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "3. Liga",          "id": 80,  "key": "soccer_germany_liga3",             "c1": 2,  "euro": 3,  "rel": 17, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Superleague Grèce", "id": 197, "key": "soccer_greece_super_league",      "c1": 1,  "euro": 4,  "rel": 13, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "A-League",         "id": 188, "key": "soccer_australia_aleague",         "c1": 2,  "euro": 6,  "rel": 99, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Série B Brésil",   "id": 72,  "key": "soccer_brazil_serie_b",            "c1": 4,  "euro": 4,  "rel": 17, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Superettan",       "id": 114, "key": "soccer_sweden_superettan",         "c1": 2,  "euro": 3,  "rel": 14, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Veikkausliiga",    "id": 244, "key": "soccer_finland_veikkausliiga",     "c1": 1,  "euro": 3,  "rel": 11, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Premier Division Irlande", "id": 357, "key": "soccer_league_of_ireland", "c1": 1,  "euro": 4,  "rel": 9,  "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "J1 League",        "id": 98,  "key": "soccer_japan_j_league",            "c1": 3,  "euro": 3,  "rel": 18, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "K League 1",       "id": 292, "key": "soccer_korea_kleague1",            "c1": 3,  "euro": 4,  "rel": 11, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Liga Profesional Argentine", "id": 128, "key": "soccer_argentina_primera_division", "c1": 2, "euro": 8, "rel": 99, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Primera División Chili", "id": 265, "key": "soccer_chile_campeonato",    "c1": 2,  "euro": 6,  "rel": 15, "ev_min": 0.05, "ev_max": 0.15},
+    {"nom": "Liga MX",          "id": 262, "key": "soccer_mexico_ligamx",             "c1": 4,  "euro": 10, "rel": 99, "ev_min": 0.05, "ev_max": 0.15},
 ]
 
 KELLY_FRAC = 0.05

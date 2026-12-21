@@ -28,6 +28,7 @@ from utils import (
     reparer_mojibake_dataframe,
     verifier_authentification,
 )
+from foot_suivi_clv import afficher_section_clv
 
 # ==========================================
 # ⚙️ CONFIGURATION DE LA PAGE
@@ -42,6 +43,7 @@ verifier_authentification()
 st.title("⚽ Centre de Commandement : Sniper Football")
 
 URL_FOOT      = "https://chienblanc.pythonanywhere.com/data/historique_sniper.csv"
+URL_SNAPSHOTS = "https://chienblanc.pythonanywhere.com/data/snapshots_foot.csv"
 URL_BACKTEST  = "https://chienblanc.pythonanywhere.com/data/backtest_results.csv"
 CAPITAL_INITIAL = 100.0
 PA_DATA_DIR = "/home/chienblanc/data"
@@ -58,14 +60,19 @@ LIGUE_NOMS = {
     218: "Bundesliga AT", 119: "Superliga",      179: "Premiership",
     106: "Ekstraklasa",    62: "Ligue 2",         79: "Bundesliga 2",
     307: "Pro League",
+    41: "League One",      42: "League Two",      80: "3. Liga",
+    197: "Superleague Grèce", 188: "A-League",    72: "Série B Brésil",
+    114: "Superettan",    244: "Veikkausliiga",  357: "Premier Division Irlande",
+    98: "J1 League",      292: "K League 1",     128: "Liga Profesional Argentine",
+    265: "Primera División Chili", 262: "Liga MX",
 }
 
 
 def _candidats_fichiers(nom: str) -> list[str]:
     """Chemins possibles CSV / DB (PA data dir en priorité)."""
     paths = []
-    env_key = "FOOT_HISTORIQUE_CSV" if nom.endswith(".csv") else "FOOT_SNIPER_DB"
-    if os.environ.get(env_key):
+    env_key = {"historique_sniper.csv": "FOOT_HISTORIQUE_CSV", "sniper_data.db": "FOOT_SNIPER_DB"}.get(nom)
+    if env_key and os.environ.get(env_key):
         paths.append(os.environ[env_key])
     if os.path.isdir(PA_DATA_DIR):
         paths.append(os.path.join(PA_DATA_DIR, nom))
@@ -172,6 +179,23 @@ def _charger_foot_depuis_db(db_path: str | None = None):
             statut AS Statut, resultat AS Profit_Unites, ligue AS Ligue,
             is_lineup_official AS Compo_Officielle,
             equipe_dom AS Equipe_Dom, equipe_ext AS Equipe_Ext, kickoff AS Kickoff,
+            timestamp AS Date, event_id AS Event_ID, marche AS Marche,
+            heures_avant_ko AS Heures_Avant_KO, cote_ouverture AS Cote_Ouverture,
+            ligne_ouverture AS Ligne_Ouverture, ligne_cloture AS Ligne_Cloture,
+            ligne_changee AS Ligne_Changee, p_novig_prise AS P_Novig_Prise,
+            p_novig_cloture AS P_Novig_Cloture, clv_novig AS CLV_Novig,
+            p_brut AS Prob_Brute, ev_modele AS EV_Modele, tier AS Tier,
+            version_modele AS Version_Modele
+        FROM paris_log ORDER BY timestamp DESC
+    """
+    sql_v25 = """
+        SELECT
+            id_match AS ID_Match, equipe AS Equipe, handicap AS Handicap,
+            cote_prise AS Cote_Prise, mise AS Mise, cote_cloture AS Cote_Cloture,
+            edge_detecte AS Edge, p_modele AS Prob_Modele, clv AS CLV,
+            statut AS Statut, resultat AS Profit_Unites, ligue AS Ligue,
+            is_lineup_official AS Compo_Officielle,
+            equipe_dom AS Equipe_Dom, equipe_ext AS Equipe_Ext, kickoff AS Kickoff,
             timestamp AS Date
         FROM paris_log ORDER BY timestamp DESC
     """
@@ -191,10 +215,15 @@ def _charger_foot_depuis_db(db_path: str | None = None):
             continue
         try:
             conn = sqlite3.connect(path)
-            try:
-                df = pd.read_sql_query(sql, conn)
-            except Exception:
-                df = pd.read_sql_query(sql_legacy, conn)
+            df = None
+            for q in (sql, sql_v25, sql_legacy):
+                try:
+                    df = pd.read_sql_query(q, conn)
+                    break
+                except Exception:
+                    continue
+            if df is None:
+                raise RuntimeError("paris_log illisible")
             conn.close()
             if df.empty:
                 return df, "empty", f"SQLite · {path} (vide)"
@@ -297,7 +326,7 @@ if st.sidebar.button("🔄 Rafraîchir les données", use_container_width=True):
 
 section = st.sidebar.radio(
     "Navigation",
-    ["📡 Live Performance", "🔬 Back-test Historique"],
+    ["📡 Live Performance", "📐 CLV & Suivi", "🔬 Back-test Historique"],
     key="dash_section",
 )
 
@@ -323,6 +352,12 @@ if section == "📡 Live Performance":
             "Sur PythonAnywhere : vérifiez que le bot foot tourne et que "
             "`/data/` pointe vers `/home/chienblanc/data/`."
         )
+        from skips_journal import afficher_section_skips
+        afficher_section_skips(
+            "journal_skips_foot.csv",
+            url="https://chienblanc.pythonanywhere.com/data/journal_skips_foot.csv",
+            titre="Foot — opportunités écartées",
+        )
         st.stop()
     afficher_alertes_chargement(
         statut_chargement, df,
@@ -330,6 +365,12 @@ if section == "📡 Live Performance":
     )
     if df.empty:
         st.warning("Journal chargé mais **0 ligne** — lancez `python export_foot_csv.py` sur PA.")
+        from skips_journal import afficher_section_skips
+        afficher_section_skips(
+            "journal_skips_foot.csv",
+            url="https://chienblanc.pythonanywhere.com/data/journal_skips_foot.csv",
+            titre="Foot — opportunités écartées",
+        )
         st.stop()
 
     n_pending_raw = int((df["Statut"] == "PENDING").sum()) if "Statut" in df.columns else 0
@@ -468,6 +509,13 @@ if section == "📡 Live Performance":
     else:
         st.success("Aucun ordre en cours sur les marchés. Le Sniper est en veille.")
 
+    from skips_journal import afficher_section_skips
+    afficher_section_skips(
+        "journal_skips_foot.csv",
+        url="https://chienblanc.pythonanywhere.com/data/journal_skips_foot.csv",
+        titre="Foot — opportunités écartées",
+    )
+
     st.markdown("---")
     st.subheader("📰 Journal de bord : 10 dernières rencontres clôturées")
     if not df_termines.empty:
@@ -488,6 +536,21 @@ if section == "📡 Live Performance":
 # ══════════════════════════════════════════
 # TAB 2 — BACK-TEST HISTORIQUE
 # ══════════════════════════════════════════
+elif section == "📐 CLV & Suivi":
+    if statut_chargement != "ok" or df.empty:
+        st.warning(f"Journal live indisponible : {src_live}")
+        st.stop()
+    st.sidebar.markdown("---")
+    st.sidebar.header("🎯 Filtres CLV")
+    df_clv = filtre_temporel_sidebar(df, key_prefix="clv")
+    df_clv = filtre_ligue_sidebar(df_clv, key="clv_ligue")
+    df_clv = filtre_marche_sidebar(df_clv, key="clv_marche")
+    afficher_section_clv(
+        df_clv,
+        url_snapshots=URL_SNAPSHOTS,
+        chemins_snapshots=_candidats_fichiers("snapshots_foot.csv"),
+    )
+
 elif section == "🔬 Back-test Historique":
     if statut_bt == "missing":
         st.warning(

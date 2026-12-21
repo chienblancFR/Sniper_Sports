@@ -269,6 +269,20 @@ CIBLES_CLV_AH = {
     62:  (0.0050, 120, "Mid"),     # Ligue 2
     79:  (0.0050, 120, "Mid"),     # Bundesliga 2
     307: (0.0050, 80,  "Niche"),   # Pro League SA
+    41:  (0.0050, 100, "Niche"),   # League One
+    42:  (0.0050, 100, "Niche"),   # League Two
+    80:  (0.0050, 100, "Niche"),   # 3. Liga
+    197: (0.0050, 80,  "Niche"),   # Superleague Grèce
+    188: (0.0050, 60,  "Niche"),   # A-League
+    72:  (0.0050, 100, "Niche"),   # Série B Brésil
+    114: (0.0050, 80,  "Niche"),   # Superettan
+    244: (0.0050, 60,  "Niche"),   # Veikkausliiga
+    357: (0.0050, 60,  "Niche"),   # Premier Division Irlande
+    98:  (0.0050, 100, "Niche"),   # J1 League
+    292: (0.0050, 60,  "Niche"),   # K League 1
+    128: (0.0050, 100, "Niche"),   # Liga Profesional Argentine
+    265: (0.0050, 80,  "Niche"),   # Primera División Chili
+    262: (0.0050, 100, "Niche"),   # Liga MX
 }
 CIBLE_CLV_AH_DEFAULT = (0.0050, 120, "Mid")
 
