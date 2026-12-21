@@ -40,6 +40,9 @@ Reset (avant de relancer le backtest / dashboard) :
   python backtest_football.py --tune --tune-metric blend --tune-clv-weight 0.6
 
   python backtest_football.py --tune --tune-metric brier
+
+  FOOT_PARAMS_TUNED_FILE=foot_params_tuned_totals.json python backtest_football.py --tune --tune-metric clv --tune-market totals
+      → Tuning CLV par marché (AH et totaux séparés, fichier de sortie dédié)
       → Étape C : retune n_prior/ρ/blend pour minimiser Brier AH vs Pinnacle
 
   python backtest_football.py --explore-ev
@@ -92,6 +95,7 @@ from foot_params import (
     xg_decay_rate,
 )
 from odds_devig import cote_fair_2way, proba_no_vig_shin_2way
+import foot_model_core as fmc
 from utils import (
     construire_tableau_objectifs_clv_ah,
     formater_objectifs_clv_ah_texte,
@@ -99,7 +103,6 @@ from utils import (
     EV_MIN_SPREADS_TIER,
     CalibrateurWalkForwardAH,
     prob_implicite_ah,
-    ajuster_ev_proportionnel,
     shrink_proba_vers_marche,
     outcome_binaire_ah,
     fit_calibration_ah_par_ligue,
@@ -897,6 +900,27 @@ def ev_total(mat, h, is_over, cote):
     return esp - 1.0
 
 
+def prob_implicite_total(mat, h, is_over, cote_max: float = 500.0) -> float:
+    """P implicite 1/cote_fair (EV=0) total asiatique — aligné calculer_prob_modele_pari live."""
+    def ev_at(c):
+        return ev_total(mat, h, is_over, max(c, 1.001))
+    lo = 1.01
+    if ev_at(lo) >= 0:
+        return float(np.clip(1.0 / lo, 0.001, 0.999))
+    hi = 2.0
+    while ev_at(hi) < 0 and hi < cote_max:
+        hi *= 1.5
+    if ev_at(hi) < 0:
+        return 0.001
+    for _ in range(64):
+        mid = (lo + hi) / 2.0
+        if ev_at(mid) >= 0:
+            hi = mid
+        else:
+            lo = mid
+    return float(np.clip(1.0 / hi, 0.001, 0.999))
+
+
 def kelly_ah(mat, h, is_home, cote):
     """Kelly mean-variance AH — 5 issues, signe correct."""
     e1, e2 = 0.0, 0.0
@@ -1264,14 +1288,27 @@ async def calculer_moyennes_venue(conn, ligue_id, saison, avant_date):
     m_dom_l = AVG(gh), m_ext_l = AVG(ga) — aligné sur actualiser_stats_ligue du bot.
     """
     async with conn.execute("""
-        SELECT AVG(CAST(gh AS REAL)), AVG(CAST(ga AS REAL))
+        SELECT AVG(CAST(gh AS REAL)), AVG(CAST(ga AS REAL)), COUNT(*)
         FROM bt_fixtures
         WHERE ligue_id=? AND saison=? AND date_utc < ?
           AND gh IS NOT NULL AND ga IS NOT NULL
     """, (ligue_id, saison, avant_date)) as cur:
         row = await cur.fetchone()
-    if row and row[0] and row[1]:
-        return float(row[0]), float(row[1])
+    async with conn.execute("""
+        SELECT AVG(CAST(gh AS REAL)), AVG(CAST(ga AS REAL))
+        FROM bt_fixtures
+        WHERE ligue_id=? AND saison=? AND gh IS NOT NULL AND ga IS NOT NULL
+    """, (ligue_id, saison - 1)) as cur:
+        prev = await cur.fetchone()
+    m_dom = float(row[0]) if row and row[0] else None
+    m_ext = float(row[1]) if row and row[1] else None
+    n = int(row[2] or 0) if row else 0
+    p_dom = float(prev[0]) if prev and prev[0] else None
+    p_ext = float(prev[1]) if prev and prev[1] else None
+    m_dom = fmc.moyenne_avec_prior(m_dom, n, p_dom)
+    m_ext = fmc.moyenne_avec_prior(m_ext, n, p_ext)
+    if m_dom and m_ext:
+        return float(m_dom), float(m_ext)
     return 1.4, 1.1
 
 
@@ -1372,10 +1409,7 @@ async def calculer_mot_luck_bt(conn, ligue_cfg, saison, avant_date):
         enjeux = [pts_c1, pts_rel] + ([pts_euro] if pts_euro is not None else [])
         d = min(abs(stats['pts'] - p) for p in enjeux)
         mot[tid] = 1.0 + (0.10 * (1 / (d + 1))) if d <= 4 else (0.95 if d > 12 else 1.0)
-        gf_ratio = (stats['gf'] / j) / (league_avg_gf or 1)
-        ga_ratio = (stats['ga'] / j) / (league_avg_ga or 1)
-        pdo = (gf_ratio + (2.0 - ga_ratio)) / 2.0
-        luck[tid] = 1.0 - (pdo - 1.0) * 0.30
+        luck[tid] = fmc.facteur_luck(stats['gf'] / j, stats['ga'] / j, league_avg_gf, league_avg_ga)
 
     return mot, luck
 
@@ -1507,19 +1541,8 @@ async def estimer_parametres_dc_bt(conn, ligue_id, saison, avant_date, mu_h, mu_
         return None
 
     x = res.x
-    log_a = x[:N]
-    log_d = x[N:2 * N]
-    gamma = float(np.exp(x[2 * N]))
     rho = float(np.clip(x[2 * N + 1], -0.40, -0.001))
-
-    mean_log_d = float(np.mean(log_d))
-    log_d -= mean_log_d
-    gamma *= np.exp(mean_log_d)
-
-    if gamma > 0:
-        scale = mu_h / gamma
-        log_a += np.log(max(scale, 1e-6))
-        gamma *= scale
+    log_a, log_d, gamma = fmc.normaliser_dc(x[:N], x[N:2 * N], x[2 * N])
 
     return {
         'gamma': gamma,
@@ -1549,8 +1572,8 @@ def calculer_lambda_blend(dc, h_id, a_id, xg_off_d, xg_def_d, xg_off_e, xg_def_e
 
     mot_map = mot_map or {}
     luck_map = luck_map or {}
-    d_d = (mot_map.get(h_id, 1.0) - 1) + (luck_map.get(h_id, 1.0) - 1)
-    d_e = (mot_map.get(a_id, 1.0) - 1) + (luck_map.get(a_id, 1.0) - 1)
+    d_d = mot_map.get(h_id, 1.0) - 1
+    d_e = mot_map.get(a_id, 1.0) - 1
     m_d = 1.0 + max(-0.25, min(0.25, d_d))
     m_e = 1.0 + max(-0.25, min(0.25, d_e))
 
@@ -1572,7 +1595,7 @@ def calculer_lambda_blend(dc, h_id, a_id, xg_off_d, xg_def_d, xg_off_e, xg_def_e
         w_xg = 1.0 - w_dc
         L_A = w_dc * L_A_dc + w_xg * L_A_xg
         L_B = w_dc * L_B_dc + w_xg * L_B_xg
-        rho = dc['rho']
+        rho = fmc.choisir_rho(dc['rho'], rho)
     else:
         L_A, L_B = L_A_xg, L_B_xg
 
@@ -1639,6 +1662,8 @@ async def reconstruire_xg_equipe(conn, team_id, ligue_id, avant_date, saison, ve
         return ligue_avg * 0.85, (ligue_avg_def or ligue_avg) * 1.25, len(rows)
 
     now = datetime.fromisoformat(avant_date.replace('Z', '+00:00'))
+    base_def = float(np.mean(list(sos_map.values()))) if sos_map else ligue_avg
+    base_att = float(np.mean(list(sos_attack_map.values()))) if sos_attack_map else ligue_avg
     tp = tc = tw = 0.0
     for fid, date_str, xg_p, xg_c, home_id, away_id, saison_m in rows:
         try:
@@ -1650,8 +1675,8 @@ async def reconstruire_xg_equipe(conn, team_id, ligue_id, avant_date, saison, ve
         if saison_m < saison:
             w *= 0.80
         opp_id = away_id if home_id == team_id else home_id
-        ratio_def = max(0.6, min(1.6, sos_map.get(opp_id, ligue_avg) / (ligue_avg or 1)))
-        ratio_att = max(0.6, min(1.6, sos_attack_map.get(opp_id, ligue_avg) / (ligue_avg or 1)))
+        ratio_def = max(0.6, min(1.6, sos_map.get(opp_id, base_def) / (base_def or 1)))
+        ratio_att = max(0.6, min(1.6, sos_attack_map.get(opp_id, base_att) / (base_att or 1)))
         tp += (xg_p / ratio_def) * w
         tc += (xg_c / ratio_att) * w
         tw += w
@@ -1688,12 +1713,10 @@ async def _blend_xg_equipe(conn, team_id, ligue_id, saison, date_utc, side,
 
     xg_off_sp, xg_def_sp, n = await _fetch(venue_sp, la_sp, lad_sp)
     xg_off_gl, xg_def_gl, _ = await _fetch('all', la_all, lad_all)
-    w = min(0.80, (n / 10.0) * 0.80)
-    return (
-        xg_off_sp * w + xg_off_gl * (1 - w),
-        xg_def_sp * w + xg_def_gl * (1 - w),
-        n,
+    off, deff = fmc.melanger_venue(
+        xg_off_sp, xg_def_sp, xg_off_gl, xg_def_gl, n, la_sp, lad_sp, la_all,
     )
+    return off, deff, n
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1874,7 +1897,7 @@ def _candidats_pour_match(mat, odds_h24, home_name_odds, ev_min_l, ev_max_l,
     totals_partner: dict = {}
     for mk, out, hv, c in odds_h24:
         if mk == 'spreads':
-            spreads_partner[(mk, hv)] = c
+            spreads_partner[(hv, out)] = c
         elif mk == 'totals':
             totals_partner[(hv, out.lower())] = c
 
@@ -1891,58 +1914,39 @@ def _candidats_pour_match(mat, odds_h24, home_name_odds, ev_min_l, ev_max_l,
             is_home = (outcome == home_name_odds) or (
                 process.extractOne(outcome, [home_name_odds])[1] > 85
             )
+            partner = next(
+                (c for (hv, out), c in spreads_partner.items()
+                 if out != outcome and abs(hv + h_val) < 0.01),
+                None,
+            )
+            cote_nv, _ = fmc.cote_novig(cote_h24, partner, cote_fair_2way)
             ev_modele = ev_ah(mat, h_val, is_home, cote_h24)
-            k = kelly_ah(mat, h_val, is_home, cote_h24)
-            cote_partner = spreads_partner.get((market, -h_val))
-            cote_novig = None
-            if cote_partner and cote_partner > 1.0:
-                cote_novig = cote_fair_2way(cote_h24, cote_partner) or cote_h24
-                ev_pinnacle = ev_ah(mat, h_val, is_home, cote_novig)
-            else:
-                ev_pinnacle = ev_modele
-            side_flag = is_home
-        else:
-            is_over = outcome.lower() == 'over'
-            ev_modele = ev_total(mat, h_val, is_over, cote_h24)
-            k = kelly_total(mat, h_val, is_over, cote_h24)
-            partner_side = 'under' if is_over else 'over'
-            cote_partner = totals_partner.get((h_val, partner_side))
-            cote_novig = None
-            if cote_partner and cote_partner > 1.0:
-                cote_novig = cote_fair_2way(cote_h24, cote_partner) or cote_h24
-                ev_pinnacle = ev_total(mat, h_val, is_over, cote_novig)
-            else:
-                ev_pinnacle = ev_modele
-            side_flag = is_over
-
-        p_modele, p_cal = None, None
-        if market == 'spreads':
             p_modele = prob_implicite_ah(mat, h_val, is_home)
             p_cal = p_modele
             if calibrateur is not None and ligue_id is not None:
                 p_cal = calibrateur.apply(ligue_id, p_modele)
-                ev_modele = ajuster_ev_proportionnel(ev_modele, p_modele, p_cal)
-            if (
-                FOOT_AH_MAX_DESACCORD > 0
-                and cote_novig is not None
-                and cote_novig > 1.0
-                and p_cal is not None
-            ):
-                p_pin = max(0.001, min(0.999, 1.0 / float(cote_novig)))
-                if abs(float(p_cal) - p_pin) > FOOT_AH_MAX_DESACCORD:
-                    continue
-            if FOOT_AH_SHRINK_ACTIF and cote_novig is not None and p_cal is not None:
-                p_shrunk = shrink_proba_vers_marche(p_cal, cote_novig, FOOT_AH_SHRINK_W)
-                if abs(p_shrunk - p_cal) > 1e-9:
-                    ev_modele = ajuster_ev_proportionnel(ev_modele, p_cal, p_shrunk)
-                    k = k * (p_shrunk / p_cal) if p_cal > 1e-9 else k
-                    p_cal = p_shrunk
-                # Shrink remplace le blend EV poids_dyn (sinon double-amortissement)
-                ev_final = ev_modele
+                ev_modele = fmc.ajuster_ev(ev_modele, p_modele, p_cal)
+            if FOOT_AH_MAX_DESACCORD > 0 and fmc.desaccord(p_cal, cote_nv) > FOOT_AH_MAX_DESACCORD:
+                continue
+            if FOOT_AH_SHRINK_ACTIF:
+                p_s = fmc.shrink_p(p_cal, cote_nv, FOOT_AH_SHRINK_W)
+                ev_final = fmc.ajuster_ev(ev_modele, p_cal, p_s)
+                p_cal = p_s
             else:
+                ev_pinnacle = ev_ah(mat, h_val, is_home, cote_nv)
                 ev_final = ev_modele * poids_dyn + ev_pinnacle * (1.0 - poids_dyn)
+            side_flag = is_home
         else:
-            ev_final = ev_modele * poids_dyn + ev_pinnacle * (1.0 - poids_dyn)
+            is_over = outcome.lower() == 'over'
+            partner_side = 'under' if is_over else 'over'
+            cote_nv, _ = fmc.cote_novig(cote_h24, totals_partner.get((h_val, partner_side)), cote_fair_2way)
+            ev_modele = ev_total(mat, h_val, is_over, cote_h24)
+            p_modele = prob_implicite_total(mat, h_val, is_over)
+            ev_final, p_cal, _raison = fmc.evaluer_candidat_totals(ev_modele, p_modele, cote_h24, cote_nv)
+            if ev_final is None:
+                continue
+            side_flag = is_over
+        k = fmc.kelly_final(ev_final, cote_h24)
 
         ev_cap = (ev_max_by_market or {}).get(market, ev_max_l)
         ev_floor = _ev_min_pour_marche(
@@ -2154,7 +2158,8 @@ def _format_tune_score(metric, score, stats):
     return f"blend={score:.4f} (CLV={clv_s}, logP={ll_s})"
 
 
-async def tune_ligue_walkforward(conn, ligue, fixtures, metric='loglik', clv_weight=0.5):
+async def tune_ligue_walkforward(conn, ligue, fixtures, metric='loglik', clv_weight=0.5,
+                                 clv_markets=('spreads',)):
     if len(fixtures) < TUNE_MIN_MATCHS:
         print(f"  ⚠️ {ligue['nom']} : {len(fixtures)} matchs (< {TUNE_MIN_MATCHS}) — ignorée", flush=True)
         return None
@@ -2175,7 +2180,7 @@ async def tune_ligue_walkforward(conn, ligue, fixtures, metric='loglik', clv_wei
     n_scored = len(fixtures) - start
     metric_label = {
         'loglik': 'log P(score)',
-        'clv': 'CLV AH moyen',
+        'clv': f"CLV moyen {'+'.join(clv_markets)}",
         'blend': f'blend CLV/logP ({clv_weight:.0%} CLV)',
         'brier': 'Brier AH (minimiser, vs Pinnacle)',
     }
@@ -2201,7 +2206,7 @@ async def tune_ligue_walkforward(conn, ligue, fixtures, metric='loglik', clv_wei
         score, stats = await _eval_params_tune(
             conn, ligue, fixtures, p, start,
             metric=metric, clv_weight=clv_weight,
-            odds_by_fid=odds_by_fid, close_by_key=close_by_key,
+            odds_by_fid=odds_by_fid, close_by_key=close_by_key, clv_markets=clv_markets,
         )
         print(f"     {label} → {_format_tune_score(metric, score, stats)}", flush=True)
         if score > best_score:
@@ -2249,14 +2254,15 @@ async def tune_ligue_walkforward(conn, ligue, fixtures, metric='loglik', clv_wei
     return best
 
 
-async def tune_hyperparams_walkforward(conn, ligues=None, metric='loglik', clv_weight=0.5):
+async def tune_hyperparams_walkforward(conn, ligues=None, metric='loglik', clv_weight=0.5,
+                                       clv_markets=('spreads',)):
     print("\n" + "=" * 60)
     print("🔧  CALIBRATION WALK-FORWARD (n_prior / rho / demi-vies)")
     print("=" * 60)
     if metric == 'loglik':
         print("  Metrique : log P(score reel | modele) — pas de lookahead, pas de ROI", flush=True)
     elif metric == 'clv':
-        print("  Metrique : CLV AH moyen (H-24 vs cloture Pinnacle) sur signaux simules", flush=True)
+        print(f"  Metrique : CLV moyen {'+'.join(clv_markets)} (H-24 vs cloture Pinnacle) sur signaux simules", flush=True)
         print(f"  Min signaux CLV : {TUNE_MIN_CLV_SIGNALS} par combinaison", flush=True)
     elif metric == 'brier':
         print("  Metrique : Brier AH P(couverture) vs Pinnacle no-vig (etape C)", flush=True)
@@ -2280,6 +2286,7 @@ async def tune_hyperparams_walkforward(conn, ligues=None, metric='loglik', clv_w
             fixtures = await cur.fetchall()
         tuned = await tune_ligue_walkforward(
             conn, ligue, fixtures, metric=metric, clv_weight=clv_weight,
+            clv_markets=clv_markets,
         )
         if tuned:
             results[ligue['id']] = tuned
@@ -2290,7 +2297,7 @@ async def tune_hyperparams_walkforward(conn, ligues=None, metric='loglik', clv_w
 
     meta_metric = {
         'loglik': 'mean_log_score_prob',
-        'clv': 'mean_clv_ah_spreads',
+        'clv': 'mean_clv_ah_spreads' if tuple(clv_markets) == ('spreads',) else f"mean_clv_{'_'.join(clv_markets)}",
         'blend': f'blend_clv_{int(clv_weight * 100)}_loglik',
         'brier': 'mean_brier_ah_vs_pinnacle',
     }.get(metric, metric)
@@ -3475,6 +3482,9 @@ async def main():
                         help='Metrique : loglik | clv | blend | brier (AH vs Pinnacle, etape C)')
     parser.add_argument('--tune-clv-weight', type=float, default=0.5,
                         help='Poids CLV dans --tune-metric blend (0.0-1.0, defaut 0.5)')
+    parser.add_argument('--tune-market', choices=('spreads', 'totals', 'both'), default='spreads',
+                        help='Marché(s) scorés par --tune-metric clv/blend (defaut spreads). '
+                             'Sortie : FOOT_PARAMS_TUNED_FILE')
     parser.add_argument('--ligue',      type=str, default=None,
                         help='Filtrer une ligue (nom partiel, ex: Championship, "Ligue 1")')
     parser.add_argument('--odds-only',  action='store_true',
@@ -3605,6 +3615,9 @@ async def main():
                 await tune_hyperparams_walkforward(
                     conn, ligues=ligues_filtrees,
                     metric=args.tune_metric, clv_weight=args.tune_clv_weight,
+                    clv_markets=(
+                        ('spreads', 'totals') if args.tune_market == 'both' else (args.tune_market,)
+                    ),
                 )
             if args.simulate or all_phases:
                 async with aiosqlite.connect(

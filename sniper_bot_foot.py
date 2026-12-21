@@ -2,7 +2,7 @@ import ftplib
 import requests, json, os, time, logging, csv, signal, shutil, unicodedata
 import numpy as np
 from scipy.stats import poisson
-from scipy.optimize import minimize_scalar, minimize
+from scipy.optimize import minimize
 from thefuzz import process
 from datetime import datetime, timedelta, timezone
 from config_env import load_project_env
@@ -11,21 +11,20 @@ load_project_env("foot")
 from skips_journal import (
     actualiser_clv as skips_actualiser_clv,
     chemin_skips,
-    enregistrer_skip,
-    marquer_pris as skips_marquer_pris,
+    enregistrer_skips_batch,
     publier_skips,
     regler_skips,
     skips_actif,
     skips_edge_min_pct,
 )
 from odds_devig import cote_fair_2way
+import foot_model_core as fmc
 from foot_params import RHO_DEFAULT, get_dc_half_life_days, get_dc_xg_blend, get_n_prior, get_rho_fallback, xg_decay_rate
 from utils import (
     appliquer_calibrateur_ah,
-    ajuster_ev_proportionnel,
+    get_cible_clv_ligue,
     get_ev_min_spreads_ligue,
     load_calibration_ah,
-    shrink_proba_vers_marche,
     FOOT_CALIB_AH_FILE_DEFAULT,
 )
 import asyncio
@@ -114,6 +113,41 @@ async def init_db():
                            timestamp_probable TEXT,
                            timestamp_officiel TEXT,
                            PRIMARY KEY (fixture_id, team_id))''')
+    # Historique Pinnacle (1 ligne par changement de cote/ligne) — analyse mouvements + steam
+    await db_conn.execute('''CREATE TABLE IF NOT EXISTS odds_events
+                          (event_id TEXT PRIMARY KEY, sport_key TEXT, ligue_id INTEGER,
+                           ligue TEXT, home TEXT, away TEXT, kickoff TEXT,
+                           first_seen TEXT, last_seen TEXT)''')
+    await db_conn.execute('''CREATE TABLE IF NOT EXISTS odds_snapshots
+                          (event_id TEXT, ligue_id INTEGER, market TEXT, selection TEXT,
+                           line REAL, price REAL, ts TEXT, heures_avant_ko REAL,
+                           is_opening INTEGER DEFAULT 0)''')
+    await db_conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_snap_evt ON odds_snapshots (event_id, market, selection, ts)"
+    )
+    # Suivi enrichi des paris (timing, ouverture, clôture no-vig, version modèle)
+    for migration in [
+        "ALTER TABLE paris_log ADD COLUMN event_id TEXT DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN marche TEXT DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN heures_avant_ko REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN cote_ouverture REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN ligne_ouverture REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN ligne_cloture REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN ligne_changee INTEGER DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN p_novig_prise REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN p_novig_cloture REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN clv_novig REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN p_brut REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN ev_modele REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN lambda_dom REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN lambda_ext REAL DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN tier TEXT DEFAULT NULL",
+        "ALTER TABLE paris_log ADD COLUMN version_modele TEXT DEFAULT NULL",
+    ]:
+        try:
+            await db_conn.execute(migration)
+        except Exception:
+            pass
     await db_conn.commit()
 
 semaphore = None
@@ -160,9 +194,19 @@ FOOT_CLV_ALERT_SEUIL = float(os.environ.get("FOOT_CLV_ALERT_SEUIL", "-0.02"))
 FOOT_CLV_ALERT_COOLDOWN_H = float(os.environ.get("FOOT_CLV_ALERT_COOLDOWN_H", "12"))
 _dernier_alerte_clv_moyenne: datetime | None = None
 
-# Fenêtre prise de paris — alignée backtest H-24 (bande autour du snapshot bt_odds_h24)
-FOOT_SCAN_HEURES_MAX = float(os.environ.get("FOOT_SCAN_HEURES_MAX", "26"))
-FOOT_SCAN_HEURES_MIN = float(os.environ.get("FOOT_SCAN_HEURES_MIN", "22"))
+# Fenêtre prise de paris : dès l'ouverture Pinnacle (0 = sans limite haute) jusqu'à H-MIN
+FOOT_SCAN_HEURES_MAX = float(os.environ.get("FOOT_SCAN_HEURES_MAX", "168"))
+FOOT_SCAN_HEURES_MIN = float(os.environ.get("FOOT_SCAN_HEURES_MIN", "0.25"))
+# Cadence fixe du cycle (snapshots Pinnacle + EV sur cote courante)
+FOOT_SCAN_INTERVAL_SEC = int(os.environ.get("FOOT_SCAN_INTERVAL_SEC", "300"))
+# Cache λ/matrice par match (h) — recalcul aussi à H<6 (météo) et H≤1.5 (compo officielle)
+FOOT_MODEL_TTL_H = float(os.environ.get("FOOT_MODEL_TTL_H", "6"))
+# Cache liste fixtures ligue (min) — évite 1 appel API-Football / ligue / cycle
+FOOT_FIXTURES_TTL_MIN = float(os.environ.get("FOOT_FIXTURES_TTL_MIN", "30"))
+# Historique Pinnacle toutes ligues dans odds_snapshots (sniper_data.db)
+FOOT_SNAPSHOTS_ACTIF = _env_bool("FOOT_SNAPSHOTS_ACTIF", True)
+# Tracker CLV : re-fetch event odds seulement dans les N dernières heures avant KO
+FOOT_CLV_TRACK_HEURES = float(os.environ.get("FOOT_CLV_TRACK_HEURES", "3"))
 
 # Calibration P(couverture) AH — foot_calibration_ah.json (--fit-calibration platt)
 FOOT_CALIB_AH = _env_bool("FOOT_CALIB_AH", False)
@@ -214,16 +258,19 @@ FOOT_FATIGUE_AH_MODE = os.environ.get("FOOT_FATIGUE_AH_MODE", "either").strip().
 _UEFA_LIGUE_IDS = {2, 3, 848}
 _cache_calendrier_equipe: dict[tuple, list] = {}
 
-# Steam / line movement AH (live only — pas de snapshots H-24→H-18 en backtest)
+# Steam / line movement (live only — snapshots odds_snapshots, pas de BT)
 FOOT_STEAM_ACTIF = _env_bool("FOOT_STEAM_ACTIF", True)
+FOOT_STEAM_TOTALS_ACTIF = _env_bool("FOOT_STEAM_TOTALS_ACTIF", True)
 FOOT_STEAM_MIN_AGE_MIN = int(os.environ.get("FOOT_STEAM_MIN_AGE_MIN", "45"))
-FOOT_STEAM_MAX_SNAPSHOTS = int(os.environ.get("FOOT_STEAM_MAX_SNAPSHOTS", "48"))
+# Référence steam = dernier snapshot vieux d'au moins N min (sinon ouverture si ≥ MIN_AGE)
+FOOT_STEAM_FENETRE_MIN = int(os.environ.get("FOOT_STEAM_FENETRE_MIN", "360"))
+# Équivalent prix d'un changement de ligne de 0.25 (ex. −0.5 → −0.25 contre nous)
+FOOT_STEAM_PCT_PAR_QUART = float(os.environ.get("FOOT_STEAM_PCT_PAR_QUART", "0.08"))
 FOOT_STEAM_WARN_PCT = float(os.environ.get("FOOT_STEAM_WARN_PCT", "0.025"))
 FOOT_STEAM_BLOCK_PCT = float(os.environ.get("FOOT_STEAM_BLOCK_PCT", "0.05"))
 FOOT_STEAM_EV_EXTRA = float(os.environ.get("FOOT_STEAM_EV_EXTRA", "0.015"))
-FOOT_STEAM_FILE = os.environ.get("FOOT_STEAM_FILE", "foot_odds_history.json")
 
-# Shrink AH : p_final = w*p_modele + (1-w)*p_novig Pinnacle (totaux inchangés)
+# Shrink AH : p_final = w*p_modele + (1-w)*p_novig Pinnacle (totaux : foot_model_core)
 FOOT_AH_SHRINK_ACTIF = _env_bool("FOOT_AH_SHRINK_ACTIF", True)
 FOOT_AH_SHRINK_W = float(os.environ.get("FOOT_AH_SHRINK_W", "0.70"))  # poids modèle
 # Skip AH si |p_modèle − p_Pin no-vig| trop grand (surconfiance) — 0 = off
@@ -417,82 +464,6 @@ RHO_DYNAMIQUE: dict[tuple, float] = {}  # clé = (ligue_id, saison)
 #                              'teams': {team_id: {'attack': float, 'defense': float}}}
 DC_PARAMS: dict[tuple, dict] = {}
 
-async def estimer_rho_saison(ligue_id: int, saison: int, mu_h: float, mu_a: float) -> float | None:
-    """
-    Estimation MLE de ρ (Dixon-Coles) à partir des scores accumulés dans scores_matchs.
-
-    La correction τ n'affecte que les 4 cellules {0,1}×{0,1}.
-    Amélioration vs approche naïve : on utilise les λ réels par match (xG de xg_cache)
-    au lieu d'un unique (μ_h, μ_a) ligue. Fallback sur μ_h / μ_a si xG absent.
-
-    Algorithme :
-      1. Charger tous les scores + IDs équipes
-      2. Batch-fetch des vrais xG depuis xg_cache (1 seule requête IN)
-      3. MLE avec τ(d, e, λ_h, λ_a) individuel par match
-    """
-    async with db_lock:
-        async with db_conn.execute(
-            "SELECT id_match, buts_dom, buts_ext, team_dom_id, team_ext_id "
-            "FROM scores_matchs WHERE ligue_id=? AND saison=?",
-            (ligue_id, saison)
-        ) as cursor:
-            rows = await cursor.fetchall()
-
-    if len(rows) < 30:
-        return None
-
-    # Batch-fetch des xG réels pour les matchs à faible score (seuls utiles pour τ)
-    # Clé xg_cache = "xg_{fixture_id}_{team_id}" ; xg_p = λ produit, xg_c = λ concédé
-    low_rows = [(fid, d, e, did, eid) for fid, d, e, did, eid in rows if d <= 1 and e <= 1]
-    xg_lookup: dict[str, tuple[float, float]] = {}
-
-    cles_dom = {f"xg_{r[0]}_{r[3]}" for r in low_rows if r[3]}
-    if cles_dom:
-        placeholders = ','.join('?' * len(cles_dom))
-        async with db_lock:
-            async with db_conn.execute(
-                f"SELECT cle, xg_p, xg_c FROM xg_cache WHERE cle IN ({placeholders}) AND is_xg=1",
-                list(cles_dom)
-            ) as cursor:
-                for cle, xg_p, xg_c in await cursor.fetchall():
-                    # xg_p = λ_home, xg_c = λ_away (perspective de l'équipe domicile)
-                    xg_lookup[cle] = (max(0.3, xg_p or mu_h), max(0.3, xg_c or mu_a))
-
-    # Construire les paires (λ_h, λ_a) par match — fallback sur μ ligue si absent
-    match_lambdas: list[tuple[int, int, float, float]] = []
-    for fid, d, e, dom_id, ext_id in low_rows:
-        cle_dom = f"xg_{fid}_{dom_id}" if dom_id else None
-        if cle_dom and cle_dom in xg_lookup:
-            lh, la = xg_lookup[cle_dom]
-        else:
-            lh, la = mu_h, mu_a
-        match_lambdas.append((d, e, lh, la))
-
-    if not match_lambdas:
-        return None
-
-    # MLE : maximise Σ log τ(d, e, λ_h, λ_a, ρ) sur les 4 cellules correctives
-    def neg_ll(rho: float) -> float:
-        ll = 0.0
-        for d, e, lh, la in match_lambdas:
-            if   d == 0 and e == 0: tau = max(1e-9, 1.0 - lh * la * rho)
-            elif d == 1 and e == 0: tau = max(1e-9, 1.0 + la * rho)
-            elif d == 0 and e == 1: tau = max(1e-9, 1.0 + lh * rho)
-            else:                   tau = max(1e-9, 1.0 - rho)          # 1-1
-            ll += np.log(tau)
-        return -ll
-
-    res = minimize_scalar(neg_ll, bounds=(-0.30, -0.01), method='bounded')
-    if res.success:
-        rho_est = round(res.x, 4)
-        n_xg = sum(1 for r in low_rows if f"xg_{r[0]}_{r[3]}" in xg_lookup)
-        logging.info(f"[ρ MLE] ligue={ligue_id} saison={saison} "
-                     f"n={len(rows)} n_low={len(match_lambdas)} "
-                     f"n_xg={n_xg} → ρ={rho_est}")
-        return rho_est
-    return None
-
-
 async def estimer_parametres_dc_complet(ligue_id: int, saison: int,
                                          mu_h: float, mu_a: float) -> dict | None:
     """
@@ -608,30 +579,20 @@ async def estimer_parametres_dc_complet(ligue_id: int, saison: int,
               [(-0.40, -0.001)])     # rho
 
     try:
-        res = minimize(neg_ll, x0, method='L-BFGS-B', bounds=bounds,
-                       options={'maxiter': 3000, 'ftol': 1e-9})
+        res = await asyncio.to_thread(
+            minimize, neg_ll, x0, method='L-BFGS-B', bounds=bounds,
+            options={'maxiter': 1500, 'ftol': 1e-8},
+        )
     except Exception as e:
         logging.warning(f"[DC MLE] ligue={ligue_id} saison={saison} erreur scipy : {e}")
         return None
+    if not res.success:
+        logging.warning(f"[DC MLE] ligue={ligue_id} saison={saison} non convergé : {res.message}")
+        return None
 
     x = res.x
-    log_a = x[:N]
-    log_d = x[N:2 * N]
-    gamma = float(np.exp(x[2 * N]))
     rho   = float(np.clip(x[2 * N + 1], -0.40, -0.001))
-
-    # Normalisation : centrer log_d pour que mean(defense) = 1 (log = 0)
-    # et compenser dans gamma → préserve λ_home_avg = gamma
-    mean_log_d = float(np.mean(log_d))
-    log_d -= mean_log_d
-    gamma *= np.exp(mean_log_d)
-
-    # Calibration absolue : ajuster gamma pour que λ_home_moyen ≈ mu_h
-    # Pour une équipe moyenne : λ_home = exp(0 + 0 + log_gamma) = gamma → gamma ← mu_h
-    if gamma > 0:
-        scale = mu_h / gamma
-        log_a += np.log(max(scale, 1e-6))
-        gamma *= scale
+    log_a, log_d, gamma = fmc.normaliser_dc(x[:N], x[N:2 * N], x[2 * N])
 
     params: dict = {
         'gamma': gamma,
@@ -1725,10 +1686,32 @@ async def alerter_api_down(
     log_info(f"🚨 Alerte API down ({label}) : {detail[:100]} (n={n})")
 
 
+_API_FOOT_RPM = float(os.environ.get("FOOT_API_FOOTBALL_RPM", "300"))
+_api_foot_next_ts = 0.0
+_api_foot_lock: asyncio.Lock | None = None
+
+
+async def _attendre_debit_api_football() -> None:
+    """Espace les appels API-Football (limite par minute du plan) — évite les rafales 429."""
+    global _api_foot_next_ts, _api_foot_lock
+    if _API_FOOT_RPM <= 0:
+        return
+    if _api_foot_lock is None:
+        _api_foot_lock = asyncio.Lock()
+    async with _api_foot_lock:
+        now = time.monotonic()
+        wait = _api_foot_next_ts - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _api_foot_next_ts = max(now, _api_foot_next_ts) + 60.0 / _API_FOOT_RPM
+
+
 async def fetch_async(session, url, headers=None, retries=3):
     source = _api_source_from_url(url)
     async with semaphore:
         for attempt in range(retries):
+            if url.startswith(URL_FOOTBALL):
+                await _attendre_debit_api_football()
             try:
                 async with session.get(url, headers=headers, timeout=15) as response:
                     if response.status == 200:
@@ -1757,6 +1740,29 @@ async def fetch_async(session, url, headers=None, retries=3):
                     return None
         await alerter_api_down(session, source, "retries épuisés (429)", immediat=False)
         return None
+
+
+_CACHE_FETCH: dict[str, tuple[float, object]] = {}
+
+
+async def fetch_cached(session, url, headers=None, ttl_s: float = 1800.0):
+    """fetch_async avec cache mémoire (réponses non vides uniquement)."""
+    now = time.time()
+    hit = _CACHE_FETCH.get(url)
+    if hit and now - hit[0] < ttl_s:
+        return hit[1]
+    data = await fetch_async(session, url, headers)
+    if data:
+        _CACHE_FETCH[url] = (now, data)
+    return data
+
+
+def _purger_cache_fetch(max_age_s: float = 86400.0) -> int:
+    now = time.time()
+    vieux = [k for k, (ts, _) in _CACHE_FETCH.items() if now - ts > max_age_s]
+    for k in vieux:
+        del _CACHE_FETCH[k]
+    return len(vieux)
 
 async def envoyer_telegram_async(session, msg):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -1849,7 +1855,22 @@ _PARIS_LOG_EXPORT_SQL = """
         equipe_dom        AS Equipe_Dom,
         equipe_ext        AS Equipe_Ext,
         kickoff           AS Kickoff,
-        timestamp         AS Date
+        timestamp         AS Date,
+        marche            AS Marche,
+        heures_avant_ko   AS Heures_Avant_KO,
+        cote_ouverture    AS Cote_Ouverture,
+        ligne_ouverture   AS Ligne_Ouverture,
+        ligne_cloture     AS Ligne_Cloture,
+        ligne_changee     AS Ligne_Changee,
+        p_novig_prise     AS P_Novig_Prise,
+        p_novig_cloture   AS P_Novig_Cloture,
+        clv_novig         AS CLV_Novig,
+        p_brut            AS Prob_Brute,
+        ev_modele         AS EV_Modele,
+        lambda_dom        AS Lambda_Dom,
+        lambda_ext        AS Lambda_Ext,
+        tier              AS Tier,
+        version_modele    AS Version_Modele
     FROM paris_log
     ORDER BY timestamp DESC
 """
@@ -2870,27 +2891,6 @@ async def verifier_xi_audit_async(session) -> int:
     return n_notifies
 
 
-async def _mins_prochain_xi_audit() -> float | None:
-    """Minutes avant le prochain KO avec audit XI en attente (pour pause adaptative)."""
-    if not FOOT_XI_AUDIT_ACTIF:
-        return None
-    async with db_lock:
-        async with db_conn.execute(
-            "SELECT kickoff FROM xi_audit WHERE notifie=0 AND kickoff IS NOT NULL"
-        ) as cur:
-            rows = await cur.fetchall()
-    now = datetime.now(timezone.utc)
-    prochains = []
-    for (kickoff,) in rows:
-        ko = _parse_kickoff_dt(kickoff)
-        if ko is None:
-            continue
-        mins = (ko - now).total_seconds() / 60
-        if mins > 0:
-            prochains.append(mins)
-    return min(prochains) if prochains else None
-
-
 async def evaluer_force_xi_probable(
     session,
     fixture_id,
@@ -3074,11 +3074,13 @@ def _raisons_fatigue_equipe(
 
 
 async def evaluer_force_rotation_calendrier(
-    session, team_id: int, kickoff_dt, ligue_id: int, default_power: float = 1.0
+    session, team_id: int, kickoff_dt, ligue_id: int, default_power: float = 1.0,
+    inclure_fatigue: bool = True,
 ) -> tuple[float, str]:
     """
     Proxy composition avant lineups officielles :
     malus λ si fatigue (congestion/repos/coupe récente) ou coupe UEFA juste après.
+    inclure_fatigue=False quand la fatigue a déjà fait sauter l'AH (sinon biais Under sur les totaux).
     Live only — BT sans fixtures UEFA.
     """
     global _xi_rotation_logue
@@ -3104,7 +3106,9 @@ async def evaluer_force_rotation_calendrier(
         if r.startswith("coupe UEFA dans"):
             malus = max(malus, FOOT_XI_CUP_APRES_MALUS)
             tags.append(r)
-        elif r.startswith("coupe UEFA il y a") or r.startswith("congestion") or r.startswith("repos"):
+        elif inclure_fatigue and (
+            r.startswith("coupe UEFA il y a") or r.startswith("congestion") or r.startswith("repos")
+        ):
             malus = max(malus, FOOT_XI_FATIGUE_MALUS)
             tags.append(r)
 
@@ -3146,131 +3150,195 @@ async def match_en_fatigue_ah(
     return True, " | ".join(details)
 
 
-def _lire_steam_history() -> dict:
-    try:
-        if os.path.isfile(FOOT_STEAM_FILE):
-            with open(FOOT_STEAM_FILE, encoding="utf-8") as f:
-                return json.load(f)
-    except Exception as e:
-        log_info(f"⚠️ Steam history lecture : {e}")
-    return {"fixtures": {}}
+_SNAP_DERNIER: dict[tuple, tuple[float, float]] = {}
+_SNAP_EVENTS_VUS: set[str] = set()
+_SNAP_CHARGE = False
 
 
-def _sauver_steam_history(data: dict) -> None:
-    try:
-        with open(FOOT_STEAM_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-    except Exception as e:
-        log_info(f"⚠️ Steam history écriture : {e}")
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
 
 
-def _cle_ligne_ah(equipe: str, handicap: float) -> str:
-    return f"{equipe}|{float(handicap):+g}"
-
-
-def enregistrer_snapshot_ah(
-    fixture_id: int, home: str, away: str, spreads_outcomes: list
-) -> None:
-    """Historise les cotes Pinnacle AH (1 snapshot/cycle si mouvement)."""
-    if not FOOT_STEAM_ACTIF or not spreads_outcomes:
+async def _charger_dernier_snapshots() -> None:
+    """Recharge le dernier prix connu par sélection (events à venir) après redémarrage."""
+    global _SNAP_CHARGE
+    if _SNAP_CHARGE:
         return
-    data = _lire_steam_history()
-    fixtures = data.setdefault("fixtures", {})
-    fid = str(fixture_id)
-    lines = {}
-    for o in spreads_outcomes:
-        try:
-            nom = o["name"]
-            h = float(o["point"])
-            cote = float(o["price"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if cote < 1.01:
-            continue
-        lines[_cle_ligne_ah(nom, h)] = round(cote, 3)
-    if not lines:
-        return
-    snap = {"ts": datetime.now(timezone.utc).isoformat(), "lines": lines}
-    entry = fixtures.setdefault(fid, {"home": home, "away": away, "snapshots": []})
-    entry["home"], entry["away"] = home, away
-    snaps = entry.setdefault("snapshots", [])
-    if snaps:
-        prev = snaps[-1].get("lines") or {}
-        if prev == lines:
-            return
-    snaps.append(snap)
-    if FOOT_STEAM_MAX_SNAPSHOTS > 0 and len(snaps) > FOOT_STEAM_MAX_SNAPSHOTS:
-        entry["snapshots"] = snaps[-FOOT_STEAM_MAX_SNAPSHOTS:]
-
-    # Purge fixtures sans update > 36 h
-    now = datetime.now(timezone.utc)
-    for gid in list(fixtures.keys()):
-        s_list = fixtures[gid].get("snapshots") or []
-        if not s_list:
-            del fixtures[gid]
-            continue
-        try:
-            last_ts = datetime.fromisoformat(s_list[-1]["ts"].replace("Z", "+00:00"))
-            if (now - last_ts).total_seconds() > 36 * 3600:
-                del fixtures[gid]
-        except Exception:
-            del fixtures[gid]
-
-    _sauver_steam_history(data)
+    _SNAP_CHARGE = True
+    now_iso = _iso_utc(datetime.now(timezone.utc))
+    async with db_lock:
+        async with db_conn.execute(
+            "SELECT event_id FROM odds_events WHERE kickoff > ?", (now_iso,)
+        ) as cur:
+            evts = [r[0] for r in await cur.fetchall()]
+        for eid in evts:
+            _SNAP_EVENTS_VUS.add(eid)
+            async with db_conn.execute(
+                """SELECT market, selection, line, price FROM odds_snapshots
+                   WHERE event_id=? ORDER BY ts ASC""",
+                (eid,),
+            ) as cur:
+                for mk, sel, line, price in await cur.fetchall():
+                    _SNAP_DERNIER[(eid, mk, sel)] = (float(line), float(price))
 
 
-def evaluer_steam_ah(fixture_id: int, equipe: str, handicap: float, cote: float) -> dict:
+async def enregistrer_snapshots_ligue(ligue: dict, cotes) -> int:
     """
-    Drift Pinnacle sur la ligne AH depuis le plus ancien snapshot ≥ MIN_AGE.
-    move_pct > 0 = cote allongée = steam contre nous.
+    Historise toutes les cotes Pinnacle pré-match de la ligue (spreads + totals).
+    Une ligne par sélection seulement si la ligne ou la cote change ; la 1re
+    observation d'un event est marquée is_opening=1.
+    """
+    if not FOOT_SNAPSHOTS_ACTIF or not isinstance(cotes, list):
+        return 0
+    await _charger_dernier_snapshots()
+    now = datetime.now(timezone.utc)
+    now_iso = _iso_utc(now)
+    rows, evt_rows = [], []
+    for ev in cotes:
+        eid = ev.get("id")
+        ko = _parse_kickoff_dt(ev.get("commence_time"))
+        if not eid or ko is None or ko <= now:
+            continue
+        pin = next((b for b in ev.get("bookmakers") or [] if b.get("key") == "pinnacle"), None)
+        if not pin:
+            continue
+        hko = round((ko - now).total_seconds() / 3600.0, 3)
+        nouveau = eid not in _SNAP_EVENTS_VUS
+        _SNAP_EVENTS_VUS.add(eid)
+        evt_rows.append((
+            eid, ligue.get("key"), ligue.get("id"), ligue.get("nom"),
+            ev.get("home_team"), ev.get("away_team"), _iso_utc(ko), now_iso, now_iso,
+        ))
+        for mkt in pin.get("markets") or []:
+            mk = mkt.get("key")
+            if mk not in ("spreads", "totals"):
+                continue
+            for o in mkt.get("outcomes") or []:
+                try:
+                    sel = str(o["name"])
+                    line = round(float(o.get("point", 0)), 2)
+                    price = round(float(o["price"]), 3)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                cle = (eid, mk, sel)
+                if _SNAP_DERNIER.get(cle) == (line, price):
+                    continue
+                _SNAP_DERNIER[cle] = (line, price)
+                rows.append((eid, ligue.get("id"), mk, sel, line, price, now_iso, hko, int(nouveau)))
+    if not evt_rows:
+        return 0
+    async with db_lock:
+        await db_conn.executemany(
+            """INSERT INTO odds_events
+               (event_id, sport_key, ligue_id, ligue, home, away, kickoff, first_seen, last_seen)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(event_id) DO UPDATE SET kickoff=excluded.kickoff,
+               last_seen=excluded.last_seen""",
+            evt_rows,
+        )
+        if rows:
+            await db_conn.executemany(
+                """INSERT INTO odds_snapshots
+                   (event_id, ligue_id, market, selection, line, price, ts, heures_avant_ko, is_opening)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                rows,
+            )
+        await db_conn.commit()
+    return len(rows)
+
+
+def _purger_snapshots_memoire() -> None:
+    """Retire de la RAM les events dont le KO est passé (la DB garde l'historique)."""
+    vus = {k[0] for k in _SNAP_DERNIER}
+    if len(vus) < 2000:
+        return
+    _SNAP_DERNIER.clear()
+    _SNAP_EVENTS_VUS.clear()
+    global _SNAP_CHARGE
+    _SNAP_CHARGE = False
+
+
+async def ouverture_selection(event_id: str, market: str, selection: str):
+    """(ligne, cote) de la 1re observation Pinnacle de la sélection, sinon (None, None)."""
+    if not event_id:
+        return None, None
+    async with db_lock:
+        async with db_conn.execute(
+            """SELECT line, price FROM odds_snapshots
+               WHERE event_id=? AND market=? AND selection=? ORDER BY ts ASC LIMIT 1""",
+            (event_id, market, selection),
+        ) as cur:
+            row = await cur.fetchone()
+    return (float(row[0]), float(row[1])) if row else (None, None)
+
+
+def _handicap_selection(market: str, selection: str, line: float) -> float:
+    """Ligne vue du parieur : plus grand = conditions plus généreuses pour la sélection."""
+    if market == "totals":
+        return -line if selection.lower() == "over" else line
+    return line
+
+
+async def evaluer_steam(event_id: str, market: str, selection: str, line: float, cote: float) -> dict:
+    """
+    Mouvement Pinnacle depuis la référence (snapshot ≥ FOOT_STEAM_FENETRE_MIN, sinon ouverture
+    si ≥ FOOT_STEAM_MIN_AGE_MIN). move_pct > 0 = marché contre nous ; un changement de ligne
+    compte FOOT_STEAM_PCT_PAR_QUART par 0.25 en plus du mouvement de prix.
     """
     vide = {
         "contre_nous": False, "avec_nous": False, "move_pct": 0.0,
         "reference": None, "actuelle": None, "age_min": 0, "block": False,
+        "ligne_ref": None,
     }
-    if not FOOT_STEAM_ACTIF:
+    if not FOOT_STEAM_ACTIF or not event_id:
         return vide
-    entry = _lire_steam_history().get("fixtures", {}).get(str(fixture_id), {})
-    snaps = entry.get("snapshots") or []
-    if len(snaps) < 2:
+    if market == "totals" and not FOOT_STEAM_TOTALS_ACTIF:
         return vide
-
     now = datetime.now(timezone.utc)
-    ref_snap = None
-    age_min = 0
-    for snap in snaps:
-        try:
-            ts = datetime.fromisoformat(snap["ts"].replace("Z", "+00:00"))
-        except Exception:
-            continue
-        delta_min = (now - ts).total_seconds() / 60.0
-        if delta_min >= FOOT_STEAM_MIN_AGE_MIN:
-            ref_snap = snap
-            age_min = int(delta_min)
-            break
-    if ref_snap is None:
+    lim_fen = _iso_utc(now - timedelta(minutes=FOOT_STEAM_FENETRE_MIN))
+    async with db_lock:
+        async with db_conn.execute(
+            """SELECT line, price, ts FROM odds_snapshots
+               WHERE event_id=? AND market=? AND selection=? AND ts<=?
+               ORDER BY ts DESC LIMIT 1""",
+            (event_id, market, selection, lim_fen),
+        ) as cur:
+            ref = await cur.fetchone()
+        if ref is None:
+            async with db_conn.execute(
+                """SELECT line, price, ts FROM odds_snapshots
+                   WHERE event_id=? AND market=? AND selection=?
+                   ORDER BY ts ASC LIMIT 1""",
+                (event_id, market, selection),
+            ) as cur:
+                ref = await cur.fetchone()
+    if ref is None:
         return vide
-
-    cle = _cle_ligne_ah(equipe, handicap)
-    ref_cote = (ref_snap.get("lines") or {}).get(cle)
     try:
-        cote_actuelle = float(cote)
-        ref_cote = float(ref_cote)
-    except (TypeError, ValueError):
+        age_min = int((now - datetime.fromisoformat(ref[2])).total_seconds() / 60)
+    except Exception:
+        return vide
+    if age_min < FOOT_STEAM_MIN_AGE_MIN:
         return {**vide, "age_min": age_min}
-
-    if ref_cote <= 1.0 or cote_actuelle <= 1.0:
-        return {**vide, "age_min": age_min, "reference": ref_cote}
-
-    move_pct = (cote_actuelle - ref_cote) / ref_cote
+    line_ref, cote_ref = float(ref[0]), float(ref[1])
+    if cote_ref <= 1.0 or cote <= 1.0:
+        return {**vide, "age_min": age_min}
+    delta_ligne = (
+        _handicap_selection(market, selection, float(line))
+        - _handicap_selection(market, selection, line_ref)
+    )
+    move_pct = (delta_ligne / 0.25) * FOOT_STEAM_PCT_PAR_QUART
+    if abs(delta_ligne) < 1e-6:
+        move_pct += (float(cote) - cote_ref) / cote_ref
     return {
         "contre_nous": move_pct >= FOOT_STEAM_WARN_PCT,
         "avec_nous": move_pct <= -FOOT_STEAM_WARN_PCT,
         "block": move_pct >= FOOT_STEAM_BLOCK_PCT,
         "move_pct": round(move_pct, 4),
-        "reference": round(ref_cote, 3),
-        "actuelle": round(cote_actuelle, 3),
+        "reference": round(cote_ref, 3),
+        "actuelle": round(float(cote), 3),
         "age_min": age_min,
+        "ligne_ref": line_ref,
     }
 
 
@@ -3282,7 +3350,8 @@ def _filtre_steam_ah_ok(steam: dict, ev_final: float, ev_lo: float) -> tuple[boo
     if not _steam_logue:
         _steam_logue = True
         log_info(
-            f"📉 Steam AH : ref ≥{FOOT_STEAM_MIN_AGE_MIN} min, "
+            f"📉 Steam (AH{' + totals' if FOOT_STEAM_TOTALS_ACTIF else ''}) : "
+            f"ref {FOOT_STEAM_FENETRE_MIN} min (min {FOOT_STEAM_MIN_AGE_MIN}), "
             f"block ≥{FOOT_STEAM_BLOCK_PCT:.1%}, "
             f"+{FOOT_STEAM_EV_EXTRA:.1%} EV si warn ≥{FOOT_STEAM_WARN_PCT:.1%}"
         )
@@ -3356,12 +3425,27 @@ def _pari_skip_foot(market_key, nom, h):
     return f"{market_key}|{nom}|{float(h):g}"
 
 
+_SKIPS_BUFFER: dict[tuple[str, str], dict] = {}
+_SKIPS_PRIS: list[tuple[str, str]] = []
+
+
+def flush_skips_foot() -> int:
+    """Écrit en une passe les refus et paris pris du cycle (CSV lu/écrit une seule fois)."""
+    items = list(_SKIPS_BUFFER.values())
+    pris = list(_SKIPS_PRIS)
+    _SKIPS_BUFFER.clear()
+    _SKIPS_PRIS.clear()
+    if not skips_actif("FOOT") or (not items and not pris):
+        return 0
+    return enregistrer_skips_batch(FICHIER_SKIPS_FOOT, items, pris=pris, sport="FOOT")
+
+
 def _skip_foot(id_m, m, ligue, market_key, nom, h, cote, ev_final, raison, home, away, detail=""):
     if not skips_actif("FOOT"):
         return
     edge = None if ev_final is None else float(ev_final) * 100.0
-    enregistrer_skip(
-        FICHIER_SKIPS_FOOT,
+    pari = _pari_skip_foot(market_key, nom, h)
+    _SKIPS_BUFFER[(str(id_m), pari)] = dict(
         sport="FOOT",
         id_match=str(id_m),
         pari=_pari_skip_foot(market_key, nom, h),
@@ -3380,44 +3464,63 @@ def _skip_foot(id_m, m, ligue, market_key, nom, h, cote, ev_final, raison, home,
     )
 
 
-async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_attack_map, mot_map, luck_map, m_dom_l, m_ext_l, cotes_data):
-    n_d, n_e = m['teams']['home']['name'], m['teams']['away']['name']
+_CACHE_MODELE: dict[int, dict] = {}
+_XI_AUDIT_SNAPSHOT_MAX_H = 26.0
+
+
+def _calculer_version_modele() -> str:
+    import hashlib
+    items = sorted((k, v) for k, v in os.environ.items() if k.startswith("FOOT_"))
+    try:
+        with open("foot_params_tuned.json", "rb") as f:
+            tuned = f.read()
+    except OSError:
+        tuned = b""
+    return "v26-" + hashlib.sha1(repr(items).encode() + tuned).hexdigest()[:8]
+
+
+VERSION_MODELE = _calculer_version_modele()
+
+
+def _phase_modele(hr: float) -> str:
+    if hr <= 1.5:
+        return "lineup"
+    if hr < 6.0:
+        return "meteo"
+    return "base"
+
+
+def _ttl_modele_h(hr: float) -> float:
+    if hr <= 1.5:
+        return 0.25
+    if hr < 6.0:
+        return min(1.0, FOOT_MODEL_TTL_H)
+    if hr > 48.0:
+        return FOOT_MODEL_TTL_H * 2.0
+    return FOOT_MODEL_TTL_H
+
+
+def _cache_modele_valide(entry: dict | None, hr: float) -> bool:
+    if not entry or entry.get("phase") != _phase_modele(hr):
+        return False
+    age_h = (datetime.now(timezone.utc) - entry["ts"]).total_seconds() / 3600.0
+    return age_h < _ttl_modele_h(hr)
+
+
+async def _calculer_base_modele(session, m, ligue, saison_correcte, sos_map, sos_attack_map,
+                                mot_map, m_dom_l, m_ext_l, hr, dt_obj) -> dict | None:
+    """λ de base (xG venue + DC + motivation + météo) — mis en cache par match."""
+    n_d = m['teams']['home']['name']
     id_d, id_e, id_m = m['teams']['home']['id'], m['teams']['away']['id'], m['fixture']['id']
-
-    dt_obj = datetime.fromisoformat(m['fixture']['date'].replace('Z', '+00:00'))
-    hr = (dt_obj - datetime.now(dt_obj.tzinfo)).total_seconds() / 3600
-
-    # Alimenter le cache d'heures dès le scan pour que calculer_pause() soit réactif
-    cache_heures_matchs[id_m] = dt_obj
-
-    # Filtre temporel : bande autour de H-24 (= snapshot backtest bt_odds_h24).
-    # Tracker CLV (H-1h / H-5min) reste indépendant — paris PENDING déjà pris.
-    if not (FOOT_SCAN_HEURES_MIN <= hr <= FOOT_SCAN_HEURES_MAX):
-        return
-
-    # poids_dyn : même courbe que backtest_football.calculer_poids_dyn (ancrage [0.9h, 36h])
-    # → à H-24 live ≈ backtest (~23 % modèle). Fenêtre de prise = FOOT_SCAN_* seulement.
-    poids_dyn = 0.10 + 0.20 * min(1.0, (hr - 0.9) / (36.0 - 0.9))
-
-    hko_label = f"🟢 H-{hr:.1f} (bande H-{FOOT_SCAN_HEURES_MAX:.0f}→H-{FOOT_SCAN_HEURES_MIN:.0f})"
-
-    n_d_m = NAME_MAPPING.get(n_d, n_d)
-    n_e_m = NAME_MAPPING.get(n_e, n_e)
-    match_o = next((c for c in cotes_data if (process.extractOne(n_d_m, [c['home_team']])[1] + process.extractOne(n_e_m, [c['away_team']])[1])/2 > 85), None)
-    if not match_o: return
-    pinnacle = next((b for b in match_o['bookmakers'] if b['key'] == 'pinnacle'), None)
-
-    if not pinnacle or not pinnacle.get('markets') or len(pinnacle['markets']) == 0: return
-    outcomes = pinnacle['markets'][0].get('outcomes')
-    if not outcomes or len(outcomes) < 2: return
-
+    if not m_dom_l or not m_ext_l:
+        return None
 
     res_lineups = await fetch_async(session, f"{URL_FOOTBALL}/fixtures/lineups?fixture={id_m}", HEADERS_FB)
-    lineup_ok = True if res_lineups and res_lineups.get('response') else False
+    lineup_ok = bool(res_lineups and res_lineups.get('response'))
 
-    # Snapshot XI probable (H-24) pour audit vs officiel avant KO — indépendant du filtre EV
-    if FOOT_XI_AUDIT_ACTIF and not lineup_ok:
-        ko_iso = dt_obj.astimezone(timezone.utc).isoformat() if dt_obj.tzinfo else dt_obj.replace(tzinfo=timezone.utc).isoformat()
+    if FOOT_XI_AUDIT_ACTIF and not lineup_ok and hr <= _XI_AUDIT_SNAPSHOT_MAX_H:
+        n_e = m['teams']['away']['name']
+        ko_iso = _iso_utc(dt_obj if dt_obj.tzinfo else dt_obj.replace(tzinfo=timezone.utc))
         await enregistrer_xi_probable_audit(
             session, id_m, id_d, n_d, n_e, "home", ligue["nom"], ko_iso, saison_correcte,
             ligue_id=ligue["id"],
@@ -3427,63 +3530,37 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
             ligue_id=ligue["id"],
         )
 
-    # ligue_avg_def : moyenne des buts encaissés par match selon le venue
-    # Home team concède en moyenne m_ext_l (buts marqués par les visiteurs)
-    # Away team concède en moyenne m_dom_l (buts marqués par les équipes à domicile)
+    ligue_avg_all = (m_dom_l + m_ext_l) / 2
     xg_d_home = await obtenir_xg_moyenne_async(session, id_d, ligue['id'], saison_correcte, sos_map, m_dom_l, venue='home', ligue_avg_def=m_ext_l, sos_attack_map=sos_attack_map)
     xg_e_away = await obtenir_xg_moyenne_async(session, id_e, ligue['id'], saison_correcte, sos_map, m_ext_l, venue='away', ligue_avg_def=m_dom_l, sos_attack_map=sos_attack_map)
-    ligue_avg_all = (m_dom_l + m_ext_l) / 2
     xg_d_all = await obtenir_xg_moyenne_async(session, id_d, ligue['id'], saison_correcte, sos_map, ligue_avg_all, venue='all', ligue_avg_def=ligue_avg_all, sos_attack_map=sos_attack_map)
     xg_e_all = await obtenir_xg_moyenne_async(session, id_e, ligue['id'], saison_correcte, sos_map, ligue_avg_all, venue='all', ligue_avg_def=ligue_avg_all, sos_attack_map=sos_attack_map)
 
-    # Pondération venue adaptative : la confiance dans les stats spécifiques (dom/ext)
-    # croît avec la taille d'échantillon. Moins de 5 matchs → on se fie surtout au global.
-    # n_spec[2] = nombre de matchs utilisés, retourné par obtenir_xg_moyenne_async
-    def w_venue(n_spec, max_spec=0.80):
-        w = min(max_spec, (n_spec / 10.0) * max_spec)
-        return w, 1.0 - w
-
-    w_d_spec, w_d_glob = w_venue(xg_d_home[2])
-    w_e_spec, w_e_glob = w_venue(xg_e_away[2])
-
-    xg_d = (
-        (xg_d_home[0] * w_d_spec) + (xg_d_all[0] * w_d_glob),
-        (xg_d_home[1] * w_d_spec) + (xg_d_all[1] * w_d_glob)
+    xg_d = fmc.melanger_venue(
+        xg_d_home[0], xg_d_home[1], xg_d_all[0], xg_d_all[1], xg_d_home[2],
+        m_dom_l, m_ext_l, ligue_avg_all,
     )
-    xg_e = (
-        (xg_e_away[0] * w_e_spec) + (xg_e_all[0] * w_e_glob),
-        (xg_e_away[1] * w_e_spec) + (xg_e_all[1] * w_e_glob)
+    xg_e = fmc.melanger_venue(
+        xg_e_away[0], xg_e_away[1], xg_e_all[0], xg_e_all[1], xg_e_away[2],
+        m_ext_l, m_dom_l, ligue_avg_all,
     )
 
-    # L'avantage domicile/extérieur est capturé par venue='home'/'away' dans obtenir_xg_moyenne_async.
-    d_d = (mot_map.get(id_d, 1.0)-1) + (luck_map.get(id_d, 1.0)-1)
-    d_e = (mot_map.get(id_e, 1.0)-1) + (luck_map.get(id_e, 1.0)-1)
+    d_d = mot_map.get(id_d, 1.0) - 1
+    d_e = mot_map.get(id_e, 1.0) - 1
     m_d, m_e = 1.0 + max(-0.25, min(0.25, d_d)), 1.0 + max(-0.25, min(0.25, d_e))
 
-    if not m_dom_l or not m_ext_l:
-        return  # Début de saison : aucun match joué, moyennes ligue à 0
+    L_A_base = xg_d[0] * m_d * xg_e[1] / m_dom_l
+    L_B_base = xg_e[0] * m_e * xg_d[1] / m_ext_l
 
-    L_A_base = (xg_d[0] * m_d / m_dom_l) * (xg_e[1] / m_dom_l) * m_dom_l
-    L_B_base = (xg_e[0] * m_e / m_ext_l) * (xg_d[1] / m_ext_l) * m_ext_l
-
-    # --- 🧮 ENRICHISSEMENT DIXON-COLES COMPLET ---
-    # Si les paramètres α/β/γ/ρ par équipe sont disponibles (MLE quotidien),
-    # on blende les λ xG (forme récente) avec les λ DC (structure saison entière).
-    # Poids DC/xG par ligue (foot_params_tuned.json, défaut 50/50).
     dc = DC_PARAMS.get((ligue['id'], saison_correcte))
     if dc and id_d in dc['teams'] and id_e in dc['teams']:
         td, te = dc['teams'][id_d], dc['teams'][id_e]
         L_A_dc = td['attack'] * te['defense'] * dc['gamma']
         L_B_dc = te['attack'] * td['defense']
         w_dc = get_dc_xg_blend(ligue['id'])
-        w_xg = 1.0 - w_dc
-        L_A_base = w_dc * L_A_dc + w_xg * L_A_base
-        L_B_base = w_dc * L_B_dc + w_xg * L_B_base
-        # Propager ρ DC (estimé conjointement, plus fiable)
-        RHO_DYNAMIQUE[(ligue['id'], saison_correcte)] = dc['rho']
+        L_A_base = w_dc * L_A_dc + (1.0 - w_dc) * L_A_base
+        L_B_base = w_dc * L_B_dc + (1.0 - w_dc) * L_B_base
 
-    # --- ⛈️ INTÉGRATION DU WEATHER EDGE ---
-    # Météo activée seulement à H < 6 (prévision fiable + marché peu anticipé)
     if hr < 6.0:
         vent, pluie = await obtenir_meteo(session, id_d, kickoff_dt=dt_obj)
         if vent > 25 or pluie > 5:
@@ -3491,54 +3568,21 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
             L_B_base = appliquer_penalite_meteo(L_B_base, vent, pluie)
             log_info(f"⛈️ Alerte Météo ({n_d}) : Vent {vent:.1f}km/h | Pluie {pluie}mm. xG réduits.")
 
-    # --- 🛡️ FILTRE PRÉLIMINAIRE (ÉCONOMISEUR D'API) ---
-    # Noms des équipes côté odds API pour comparaison exacte dans la boucle
-    home_team_odds = match_o['home_team']
-    away_team_odds = match_o['away_team']
+    L_A_base, L_B_base = max(0.4, L_A_base), max(0.4, L_B_base)
+    return {
+        "ts": datetime.now(timezone.utc), "phase": _phase_modele(hr),
+        "L_A_base": L_A_base, "L_B_base": L_B_base, "lineup_ok": lineup_ok,
+        "mat_prelim": generer_matrice_dixon(L_A_base, L_B_base, ligue['id'], saison_correcte),
+        "adj": None,
+    }
 
-    # Steam AH : snapshot Pinnacle spreads (avant filtre EV — construit l'historique)
-    spreads_mkt = next((mkt for mkt in pinnacle['markets'] if mkt.get('key') == 'spreads'), None)
-    if spreads_mkt:
-        enregistrer_snapshot_ah(
-            id_m, home_team_odds, away_team_odds, spreads_mkt.get('outcomes') or []
-        )
 
-    mat_preliminaire = generer_matrice_dixon(max(0.4, L_A_base), max(0.4, L_B_base), ligue['id'], saison_correcte)
-    match_potentiel = False
+async def _calculer_ajustements(session, m, ligue, saison_correcte, hr, dt_obj, base: dict) -> dict:
+    """Fatigue, XI probable, rotation, compo officielle → multiplicateurs λ plafonnés."""
+    n_d, n_e = m['teams']['home']['name'], m['teams']['away']['name']
+    id_d, id_e, id_m = m['teams']['home']['id'], m['teams']['away']['id'], m['fixture']['id']
 
-    for market in pinnacle['markets']:
-        market_key_prelim = market['key']
-        if market_key_prelim not in ('spreads', 'totals'):
-            continue
-        if not _marche_autorise(market_key_prelim, ligue['id']):
-            continue
-        for out in market.get('outcomes', []):
-            try:
-                h_prelim = float(out.get('point', 0))
-                cote_prelim = float(out['price'])
-
-                if market_key_prelim == 'spreads':
-                    is_h_odds_prelim = (out['name'] == home_team_odds)
-                    ev_prelim = calculer_ev_ah(mat_preliminaire, h_prelim, is_h_odds_prelim, cote_prelim)
-                else:
-                    is_over_prelim = out['name'].lower() == 'over'
-                    ev_prelim = calculer_ev_total_asiatique(mat_preliminaire, h_prelim, is_over_prelim, cote_prelim)
-
-                if ev_prelim > -0.05:
-                    match_potentiel = True
-                    break
-            except Exception:
-                continue
-
-        if match_potentiel:
-            break
-
-    if not match_potentiel:
-        return
-
-    # Fatigue / congestion / coupe — AH only (après prelim pour économiser l'API)
-    skip_ah_fatigue = False
-    detail_fatigue = ""
+    skip_ah_fatigue, detail_fatigue = False, ""
     if FOOT_FATIGUE_AH_ACTIF:
         skip_ah_fatigue, detail_fatigue = await match_en_fatigue_ah(
             session, id_d, id_e, dt_obj, ligue['id']
@@ -3546,124 +3590,164 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
         if skip_ah_fatigue:
             log_info(f"😴 Skip AH fatigue {n_d}-{n_e} : {detail_fatigue}")
 
-    # 2. Impact absences — XI probable (titulaires habituels blessés) dès H-24 ;
-    #    fallback compteur /injuries si FOOT_XI off ou XI type indisponible.
     note_xi = ""
     if FOOT_XI_PROBABLE_ACTIF:
         force_xi_d, det_d, ok_d = await evaluer_force_xi_probable(
-            session, id_m, id_d, saison_correcte,
-            ligue_id=ligue["id"], kickoff_dt=dt_obj,
+            session, id_m, id_d, saison_correcte, ligue_id=ligue["id"], kickoff_dt=dt_obj,
         )
         force_xi_e, det_e, ok_e = await evaluer_force_xi_probable(
-            session, id_m, id_e, saison_correcte,
-            ligue_id=ligue["id"], kickoff_dt=dt_obj,
+            session, id_m, id_e, saison_correcte, ligue_id=ligue["id"], kickoff_dt=dt_obj,
         )
-        if det_d or det_e:
-            parts = []
-            if det_d:
-                parts.append(f"Dom {det_d}")
-            if det_e:
-                parts.append(f"Ext {det_e}")
+        parts = [p for p in (f"Dom {det_d}" if det_d else "", f"Ext {det_e}" if det_e else "") if p]
+        if parts:
             note_xi = " | ".join(parts)
             log_info(f"👥 XI probable {n_d}-{n_e} : {note_xi}")
-        force_blessure_d = (
-            force_xi_d if ok_d else await evaluer_impact_blessures(session, id_m, id_d)
-        )
-        force_blessure_e = (
-            force_xi_e if ok_e else await evaluer_impact_blessures(session, id_m, id_e)
-        )
+        force_blessure_d = force_xi_d if ok_d else await evaluer_impact_blessures(session, id_m, id_d)
+        force_blessure_e = force_xi_e if ok_e else await evaluer_impact_blessures(session, id_m, id_e)
     else:
         force_blessure_d = await evaluer_impact_blessures(session, id_m, id_d)
         force_blessure_e = await evaluer_impact_blessures(session, id_m, id_e)
 
-    # 2b. Proxy rotation calendrier (fatigue / coupe UEFA juste après) → malus λ
-    #     tant que la compo officielle n'est pas encore appliquée (H-1).
     note_rot = ""
     force_rot_d = force_rot_e = 1.0
     if FOOT_XI_ROTATION_ACTIF:
         force_rot_d, det_rot_d = await evaluer_force_rotation_calendrier(
-            session, id_d, dt_obj, ligue["id"]
+            session, id_d, dt_obj, ligue["id"], inclure_fatigue=not skip_ah_fatigue,
         )
         force_rot_e, det_rot_e = await evaluer_force_rotation_calendrier(
-            session, id_e, dt_obj, ligue["id"]
+            session, id_e, dt_obj, ligue["id"], inclure_fatigue=not skip_ah_fatigue,
         )
-        if det_rot_d or det_rot_e:
-            parts = []
-            if det_rot_d:
-                parts.append(f"Dom {det_rot_d}")
-            if det_rot_e:
-                parts.append(f"Ext {det_rot_e}")
+        parts = [p for p in (f"Dom {det_rot_d}" if det_rot_d else "", f"Ext {det_rot_e}" if det_rot_e else "") if p]
+        if parts:
             note_rot = " | ".join(parts)
             log_info(f"🔄 Rotation λ {n_d}-{n_e} : {note_rot}")
 
-    # Réutiliser la matrice préliminaire si aucune absence / rotation ne modifie les λ
-    mult_d = force_blessure_d * force_rot_d
-    mult_e = force_blessure_e * force_rot_e
-    if mult_d == 1.0 and mult_e == 1.0:
-        mat = mat_preliminaire
-    else:
-        L_A = L_A_base * mult_d
-        L_B = L_B_base * mult_e
-        mat = generer_matrice_dixon(max(0.4, L_A), max(0.4, L_B), ligue['id'], saison_correcte)
+    mult_d = fmc.plafonner_mult(force_blessure_d * force_rot_d)
+    mult_e = fmc.plafonner_mult(force_blessure_e * force_rot_e)
 
-    # 3. BOUCLIER H-1 : Impact de la Composition Officielle
-    mat_lineup_drop = None
-    alerte_lineup_text = ""
-    if lineup_ok and hr <= 1.5:
-        force_lineup_d = await evaluer_force_lineup(
-            session, id_m, id_d, saison_correcte, ligue_id=ligue["id"]
-        )
-        force_lineup_e = await evaluer_force_lineup(
-            session, id_m, id_e, saison_correcte, ligue_id=ligue["id"]
-        )
-
+    alerte_lineup_text, bump_rotation, compo_appliquee = "", 0.0, False
+    if base["lineup_ok"] and hr <= 1.5:
+        force_lineup_d = await evaluer_force_lineup(session, id_m, id_d, saison_correcte, ligue_id=ligue["id"])
+        force_lineup_e = await evaluer_force_lineup(session, id_m, id_e, saison_correcte, ligue_id=ligue["id"])
         if force_lineup_d <= 0.90 or force_lineup_e <= 0.90:
-            # Compo officielle = vérité : plus de proxy rotation calendrier
-            L_A_drop = L_A_base * force_blessure_d * force_lineup_d
-            L_B_drop = L_B_base * force_blessure_e * force_lineup_e
-            mat_lineup_drop = generer_matrice_dixon(max(0.4, L_A_drop), max(0.4, L_B_drop), ligue['id'], saison_correcte)
+            # Compo officielle = vérité : remplace blessures + rotation (pas de double comptage)
+            mult_d = fmc.plafonner_mult(force_lineup_d)
+            mult_e = fmc.plafonner_mult(force_lineup_e)
+            bump_rotation, compo_appliquee = 0.02, True
             alerte_lineup_text = f"🔄 ROTATION MASSIVE DÉTECTÉE (Dom: {force_lineup_d:.2f}x | Ext: {force_lineup_e:.2f}x)"
-    notes_compo = []
-    if note_xi:
-        notes_compo.append(f"👥 XI probable : {note_xi}")
-    if note_rot and mat_lineup_drop is None:
-        notes_compo.append(f"🔄 Rotation calendrier : {note_rot}")
-    if notes_compo:
-        extra = "\n".join(notes_compo)
+
+    notes = []
+    if note_xi and not compo_appliquee:
+        notes.append(f"👥 XI probable : {note_xi}")
+    if note_rot and not compo_appliquee:
+        notes.append(f"🔄 Rotation calendrier : {note_rot}")
+    if notes:
+        extra = "\n".join(notes)
         alerte_lineup_text = f"{alerte_lineup_text}\n{extra}" if alerte_lineup_text else extra
 
-    # Meilleur signal par type de marché (AH + totaux indépendants sur le même match)
-    if mat_lineup_drop is not None:
-        mat_actif = mat_lineup_drop
-        bump_rotation = 0.02
+    if mult_d == 1.0 and mult_e == 1.0:
+        mat = base["mat_prelim"]
     else:
-        mat_actif = mat
-        bump_rotation = 0.0
+        mat = generer_matrice_dixon(
+            max(0.4, base["L_A_base"] * mult_d), max(0.4, base["L_B_base"] * mult_e),
+            ligue['id'], saison_correcte,
+        )
+    return {
+        "mat": mat, "mult_d": mult_d, "mult_e": mult_e,
+        "skip_ah_fatigue": skip_ah_fatigue, "detail_fatigue": detail_fatigue,
+        "bump_rotation": bump_rotation, "alerte_lineup_text": alerte_lineup_text,
+    }
 
-    # Collecte candidats AH + totaux → meilleur EV par marché (max 2 paris/match)
+
+async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_attack_map, mot_map, luck_map, m_dom_l, m_ext_l, cotes_data):
+    n_d, n_e = m['teams']['home']['name'], m['teams']['away']['name']
+    id_m = m['fixture']['id']
+
+    dt_obj = datetime.fromisoformat(m['fixture']['date'].replace('Z', '+00:00'))
+    hr = (dt_obj - datetime.now(dt_obj.tzinfo)).total_seconds() / 3600
+    cache_heures_matchs[id_m] = dt_obj
+
+    if hr < FOOT_SCAN_HEURES_MIN:
+        return
+    if FOOT_SCAN_HEURES_MAX > 0 and hr > FOOT_SCAN_HEURES_MAX:
+        return
+
+    # poids_dyn : uniquement si shrink AH désactivé (legacy) — même courbe que backtest
+    poids_dyn = 0.10 + 0.20 * min(1.0, (hr - 0.9) / (36.0 - 0.9))
+    hko_label = f"🟢 H-{hr:.1f}"
+
+    n_d_m = NAME_MAPPING.get(n_d, n_d)
+    n_e_m = NAME_MAPPING.get(n_e, n_e)
+    match_o = next((c for c in cotes_data if (process.extractOne(n_d_m, [c['home_team']])[1] + process.extractOne(n_e_m, [c['away_team']])[1])/2 > 85), None)
+    if not match_o:
+        return
+    pinnacle = next((b for b in match_o['bookmakers'] if b['key'] == 'pinnacle'), None)
+    if not pinnacle or not pinnacle.get('markets'):
+        return
+    event_id = match_o.get('id')
+    home_team_odds = match_o['home_team']
+    away_team_odds = match_o['away_team']
+
+    entry = _CACHE_MODELE.get(id_m)
+    if not _cache_modele_valide(entry, hr):
+        entry = await _calculer_base_modele(
+            session, m, ligue, saison_correcte, sos_map, sos_attack_map,
+            mot_map, m_dom_l, m_ext_l, hr, dt_obj,
+        )
+        if entry is None:
+            return
+        _CACHE_MODELE[id_m] = entry
+
+    mat_preliminaire = entry["mat_prelim"]
+    match_potentiel = False
+    for market in pinnacle['markets']:
+        mk = market['key']
+        if mk not in ('spreads', 'totals') or not _marche_autorise(mk, ligue['id']):
+            continue
+        for out in market.get('outcomes', []):
+            try:
+                h_p, c_p = float(out.get('point', 0)), float(out['price'])
+                if mk == 'spreads':
+                    ev_p = calculer_ev_ah(mat_preliminaire, h_p, out['name'] == home_team_odds, c_p)
+                else:
+                    ev_p = calculer_ev_total_asiatique(mat_preliminaire, h_p, out['name'].lower() == 'over', c_p)
+                if ev_p > -0.05:
+                    match_potentiel = True
+                    break
+            except Exception:
+                continue
+        if match_potentiel:
+            break
+    if not match_potentiel:
+        return
+
+    if entry["adj"] is None:
+        entry["adj"] = await _calculer_ajustements(session, m, ligue, saison_correcte, hr, dt_obj, entry)
+    adj = entry["adj"]
+    mat_actif = adj["mat"]
+    bump_rotation = adj["bump_rotation"]
+    skip_ah_fatigue = adj["skip_ah_fatigue"]
+    alerte_lineup_text = adj["alerte_lineup_text"]
+    lineup_ok = entry["lineup_ok"]
+    lambda_dom = entry["L_A_base"] * adj["mult_d"]
+    lambda_ext = entry["L_B_base"] * adj["mult_e"]
+    _, _, tier = get_cible_clv_ligue(ligue['id'])
+
     async with db_lock:
         marches_bloques = await _marches_pending_sur_match(db_conn, id_m)
         n_ah_saison = 0
         if FOOT_P1_AH and FOOT_AH_MAX_LIGUE_SAISON > 0:
-            n_ah_saison = await compter_ah_ligue_saison(
-                db_conn, ligue['nom'], saison_correcte
-            )
+            n_ah_saison = await compter_ah_ligue_saison(db_conn, ligue['nom'], saison_correcte)
 
     candidats = []
     for market in pinnacle['markets']:
         market_key = market['key']
         if market_key not in ('spreads', 'totals'):
             continue
-        if not _marche_autorise(market_key, ligue['id']):
-            continue
-        if market_key in marches_bloques:
-            continue
-        if market_key == 'spreads' and skip_ah_fatigue:
+        if not _marche_autorise(market_key, ligue['id']) or market_key in marches_bloques:
             continue
         if (
-            market_key == 'spreads'
-            and FOOT_P1_AH
-            and FOOT_AH_MAX_LIGUE_SAISON > 0
+            market_key == 'spreads' and FOOT_P1_AH and FOOT_AH_MAX_LIGUE_SAISON > 0
             and n_ah_saison >= FOOT_AH_MAX_LIGUE_SAISON
         ):
             continue
@@ -3672,119 +3756,97 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
 
         for out in outcomes:
             h, cote, nom = float(out['point']), float(out['price']), out['name']
-
             if cote < 1.70:
-                continue  # Cotes courtes : ratio edge/bruit défavorable (aligné backtest)
+                continue
+
+            if market_key == 'spreads' and skip_ah_fatigue:
+                _skip_foot(
+                    id_m, m, ligue, market_key, nom, h, cote, None,
+                    "FATIGUE", home_team_odds, away_team_odds, detail=adj["detail_fatigue"],
+                )
+                continue
 
             async with db_lock:
                 async with db_conn.execute(
-                    "SELECT cote_prise FROM paris_log WHERE id_match=? AND equipe=? AND handicap=?",
+                    "SELECT 1 FROM paris_log WHERE id_match=? AND equipe=? AND handicap=?",
                     (id_m, nom, h)
                 ) as cursor:
                     if await cursor.fetchone():
                         continue
-                if market_key in await _marches_pending_sur_match(db_conn, id_m):
-                    continue
+
+            if market_key == 'spreads':
+                partner = next(
+                    (float(o['price']) for o in outcomes
+                     if o['name'] != nom and abs(float(o.get('point', 0)) + h) < 0.01),
+                    None,
+                )
+            else:
+                partner = next(
+                    (float(o['price']) for o in outcomes
+                     if o['name'] != nom and abs(float(o.get('point', 0)) - h) < 0.01),
+                    None,
+                )
+            cote_nv, _partner_ok = fmc.cote_novig(cote, partner, cote_fair_2way)
 
             if market_key == 'spreads':
                 is_h_odds = (nom == home_team_odds)
-                cote_partenaire = next(
-                    (float(o['price']) for o in outcomes
-                     if o['name'] != nom and abs(float(o.get('point', 0)) + h) < 0.01),
-                    None
-                )
-                if cote_partenaire and cote_partenaire > 1.0:
-                    cote_novig = cote_fair_2way(cote, cote_partenaire) or cote
-                else:
-                    cote_novig = None
                 ev_modele = calculer_ev_ah(mat_actif, h, is_h_odds, cote)
-                ev_pinnacle = (
-                    calculer_ev_ah(mat_actif, h, is_h_odds, cote_novig)
-                    if cote_novig else ev_modele
-                )
-                kelly_theorique = calculer_kelly_ah(mat_actif, h, is_h_odds, cote)
-                p_modele = calculer_prob_modele_pari(mat_actif, 'spreads', h, is_h_odds=is_h_odds)
-                p_pour_ev = p_modele
-                if FOOT_CALIB_AH and p_modele is not None:
-                    p_cal = appliquer_calibrateur_ah(ligue['id'], p_modele, _CALIB_AH_STORE)
-                    if p_cal != p_modele:
-                        ev_modele = ajuster_ev_proportionnel(ev_modele, p_modele, p_cal)
-                        p_pour_ev = p_cal
-                        p_modele = p_cal
-                # Filtre qualité CLV : trop loin de Pin no-vig → skip (avant shrink)
-                if (
-                    FOOT_AH_MAX_DESACCORD > 0
-                    and cote_novig is not None
-                    and cote_novig > 1.0
-                    and p_pour_ev is not None
-                ):
-                    p_pin = max(0.001, min(0.999, 1.0 / float(cote_novig)))
-                    delta = abs(float(p_pour_ev) - p_pin)
-                    if delta > FOOT_AH_MAX_DESACCORD:
-                        log_info(
-                            f"🚫 AH désaccord Pin {n_d}-{n_e} {nom} ({h:+g}) : "
-                            f"Δ={delta:.1%} > {FOOT_AH_MAX_DESACCORD:.0%} "
-                            f"(modèle {p_pour_ev:.1%} vs Pin {p_pin:.1%})"
-                        )
-                        _skip_foot(
-                            id_m, m, ligue, "spreads", nom, h, cote, None,
-                            "DESACCORD", home_team_odds, away_team_odds,
-                        )
-                        continue
-                if FOOT_AH_SHRINK_ACTIF and cote_novig is not None and p_pour_ev is not None:
-                    p_shrunk = shrink_proba_vers_marche(p_pour_ev, cote_novig, FOOT_AH_SHRINK_W)
-                    if abs(p_shrunk - p_pour_ev) > 1e-9:
-                        ev_modele = ajuster_ev_proportionnel(ev_modele, p_pour_ev, p_shrunk)
-                        kelly_theorique = kelly_theorique * (p_shrunk / p_pour_ev)
-                        p_modele = p_shrunk
-                    ev_final = ev_modele
+                ev_pinnacle = calculer_ev_ah(mat_actif, h, is_h_odds, cote_nv)
+                p_brut = calculer_prob_modele_pari(mat_actif, 'spreads', h, is_h_odds=is_h_odds)
+                p_fin = p_brut
+                if FOOT_CALIB_AH and p_brut is not None:
+                    p_cal = appliquer_calibrateur_ah(ligue['id'], p_brut, _CALIB_AH_STORE)
+                    if p_cal != p_brut:
+                        ev_modele = fmc.ajuster_ev(ev_modele, p_brut, p_cal)
+                        p_fin = p_cal
+                if FOOT_AH_MAX_DESACCORD > 0 and fmc.desaccord(p_fin, cote_nv) > FOOT_AH_MAX_DESACCORD:
+                    _skip_foot(
+                        id_m, m, ligue, "spreads", nom, h, cote, None,
+                        "DESACCORD", home_team_odds, away_team_odds,
+                        detail=f"modèle {p_fin:.1%} vs Pin {1/cote_nv:.1%}",
+                    )
+                    continue
+                if FOOT_AH_SHRINK_ACTIF:
+                    p_s = fmc.shrink_p(p_fin, cote_nv, FOOT_AH_SHRINK_W)
+                    ev_final = fmc.ajuster_ev(ev_modele, p_fin, p_s)
+                    p_fin = p_s
                 else:
                     ev_final = (ev_modele * poids_dyn) + (ev_pinnacle * (1 - poids_dyn))
                 market_label = "🏆 HANDICAP"
                 pari_display = f"{nom} ({h:+g})"
             else:
                 is_over = nom.lower() == 'over'
-                cote_partenaire = next(
-                    (float(o['price']) for o in outcomes
-                     if o['name'] != nom and abs(float(o.get('point', 0)) - h) < 0.01),
-                    None
-                )
-                if cote_partenaire and cote_partenaire > 1.0:
-                    cote_novig = cote_fair_2way(cote, cote_partenaire) or cote
-                else:
-                    cote_novig = cote
                 ev_modele = calculer_ev_total_asiatique(mat_actif, h, is_over, cote)
-                ev_pinnacle = calculer_ev_total_asiatique(mat_actif, h, is_over, cote_novig)
-                kelly_theorique = calculer_kelly_total(mat_actif, h, is_over, cote)
-                p_modele = calculer_prob_modele_pari(mat_actif, 'totals', h, is_over=is_over)
+                ev_pinnacle = calculer_ev_total_asiatique(mat_actif, h, is_over, cote_nv)
+                p_brut = calculer_prob_modele_pari(mat_actif, 'totals', h, is_over=is_over)
+                ev_final, p_fin, raison = fmc.evaluer_candidat_totals(ev_modele, p_brut, cote, cote_nv)
+                if ev_final is None:
+                    _skip_foot(
+                        id_m, m, ligue, "totals", nom, h, cote, None,
+                        raison, home_team_odds, away_team_odds,
+                        detail=f"modèle {p_brut:.1%} vs Pin {1/cote_nv:.1%}",
+                    )
+                    continue
                 market_label = "⚽ TOTAL"
                 pari_display = f"{nom} {h:g}"
-                ev_final = (ev_modele * poids_dyn) + (ev_pinnacle * (1 - poids_dyn))
 
-            if market_key == 'spreads' and FOOT_STEAM_ACTIF:
-                steam = evaluer_steam_ah(id_m, nom, h, cote)
+            if ev_lo <= ev_final <= ev_hi:
+                steam = await evaluer_steam(event_id, market_key, nom, h, cote)
                 ok_steam, raison_steam = _filtre_steam_ah_ok(steam, ev_final, ev_lo)
                 if not ok_steam:
-                    log_info(f"🚫 Steam AH skip {n_d}-{n_e} {pari_display} : {raison_steam}")
+                    log_info(f"🚫 Steam skip {n_d}-{n_e} {pari_display} : {raison_steam}")
                     _skip_foot(
                         id_m, m, ligue, market_key, nom, h, cote, ev_final,
                         "STEAM", home_team_odds, away_team_odds, detail=raison_steam,
                     )
                     continue
-                if steam.get("avec_nous") and abs(steam.get("move_pct", 0)) >= FOOT_STEAM_WARN_PCT:
-                    log_info(
-                        f"📈 Steam AH avec nous {pari_display} "
-                        f"{steam['move_pct']:+.1%} ({steam['reference']}→{steam['actuelle']})"
-                    )
-
-            if ev_lo <= ev_final <= ev_hi:
-                mise_u = round((kelly_theorique * 100) * KELLY_COURANT, 2)
-                mise_u = min(mise_u, 5.0)
+                kelly = fmc.kelly_final(ev_final, cote)
+                mise_u = min(round((kelly * 100) * KELLY_COURANT, 2), 5.0)
                 if mise_u >= 0.1:
                     candidats.append({
                         'ev_final': ev_final, 'ev_modele': ev_modele, 'ev_pinnacle': ev_pinnacle,
                         'h': h, 'cote': cote, 'nom': nom, 'mise_u': mise_u,
-                        'p_modele': p_modele,
+                        'p_modele': p_fin, 'p_brut': p_brut, 'p_novig': 1.0 / cote_nv,
                         'market_key': market_key, 'market_label': market_label,
                         'pari_display': pari_display,
                     })
@@ -3812,75 +3874,57 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
     rotation_note = f"\n⚠️ {alerte_lineup_text}" if alerte_lineup_text else ""
     paris_pris = 0
 
-    pris_keys = {
-        _pari_skip_foot(c["market_key"], c["nom"], c["h"])
-        for c in par_marche.values()
-    }
+    pris_keys = {_pari_skip_foot(c["market_key"], c["nom"], c["h"]) for c in par_marche.values()}
     for c in candidats:
-        key = _pari_skip_foot(c["market_key"], c["nom"], c["h"])
-        if key not in pris_keys:
+        if _pari_skip_foot(c["market_key"], c["nom"], c["h"]) not in pris_keys:
             _skip_foot(
                 id_m, m, ligue, c["market_key"], c["nom"], c["h"], c["cote"], c["ev_final"],
                 "SELECTION", home_team_odds, away_team_odds,
             )
 
     for best in par_marche.values():
-        if best['market_key'] in marches_bloques:
-            log_info(
-                f"Skip {best['market_key']} {n_d}-{n_e}: pari {best['market_key']} déjà PENDING"
-            )
-            continue
-
-        if (
-            best['market_key'] == 'spreads'
-            and FOOT_P1_AH
-            and FOOT_AH_MAX_LIGUE_SAISON > 0
-        ):
+        if best['market_key'] == 'spreads' and FOOT_P1_AH and FOOT_AH_MAX_LIGUE_SAISON > 0:
             async with db_lock:
-                n_ah_saison = await compter_ah_ligue_saison(
-                    db_conn, ligue['nom'], saison_correcte
-                )
+                n_ah_saison = await compter_ah_ligue_saison(db_conn, ligue['nom'], saison_correcte)
             if n_ah_saison >= FOOT_AH_MAX_LIGUE_SAISON:
-                log_info(
-                    f"Skip AH {ligue['nom']} {n_d}-{n_e}: "
-                    f"cap saison {n_ah_saison}/{FOOT_AH_MAX_LIGUE_SAISON}"
-                )
+                log_info(f"Skip AH {ligue['nom']} {n_d}-{n_e}: cap saison {n_ah_saison}/{FOOT_AH_MAX_LIGUE_SAISON}")
                 continue
 
         h, cote, nom = best['h'], best['cote'], best['nom']
         ev_final = best['ev_final']
         ev_modele, ev_pinnacle = best['ev_modele'], best['ev_pinnacle']
         mise_u, p_modele = best['mise_u'], best['p_modele']
+        ligne_ouv, cote_ouv = await ouverture_selection(event_id, best['market_key'], nom)
 
         async with db_lock:
             if best['market_key'] in await _marches_pending_sur_match(db_conn, id_m):
-                log_info(
-                    f"Skip {best['market_key']} {n_d}-{n_e}: pari {best['market_key']} déjà PENDING"
-                )
+                log_info(f"Skip {best['market_key']} {n_d}-{n_e}: pari {best['market_key']} déjà PENDING")
                 continue
             ligue_tag = f"{ligue['nom']} [{best['market_key']}]"
             cur = await db_conn.execute("""INSERT OR IGNORE INTO paris_log
                 (id_match, equipe, handicap, cote_prise, mise, edge_detecte, p_modele, ligue,
-                 is_lineup_official, timestamp, equipe_dom, equipe_ext, kickoff)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 is_lineup_official, timestamp, equipe_dom, equipe_ext, kickoff,
+                 event_id, marche, heures_avant_ko, cote_ouverture, ligne_ouverture,
+                 p_novig_prise, p_brut, ev_modele, lambda_dom, lambda_ext, tier, version_modele)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (id_m, nom, h, cote, mise_u, round(ev_final, 4), round(p_modele, 4), ligue_tag,
                  int(lineup_ok), datetime.now().isoformat(),
-                 home_team_odds, away_team_odds, m['fixture']['date']))
+                 home_team_odds, away_team_odds, m['fixture']['date'],
+                 event_id, best['market_key'], round(hr, 2), cote_ouv, ligne_ouv,
+                 round(best['p_novig'], 4), round(best['p_brut'], 4), round(ev_modele, 4),
+                 round(lambda_dom, 3), round(lambda_ext, 3), tier, VERSION_MODELE))
             await db_conn.commit()
             if cur.rowcount == 0:
                 log_info(f"Skip {best['market_key']} {n_d}-{n_e}: doublon DB ignoré")
                 continue
             marches_bloques.add(best['market_key'])
-            skips_marquer_pris(
-                FICHIER_SKIPS_FOOT, "FOOT", str(id_m),
-                _pari_skip_foot(best["market_key"], best["nom"], best["h"]),
-            )
+        _SKIPS_PRIS.append((str(id_m), _pari_skip_foot(best["market_key"], best["nom"], best["h"])))
 
         msg = (f"🎯 *SIGNAL [{ligue['nom']}] {best['market_label']}*\n"
                f"🏟️ {n_d} - {n_e}\n{badge} | {hko_label}{rotation_note}\n"
                f"💎 Pari : *{best['pari_display']}* @ {cote:.2f}\n"
                f"🔥 Value : *+{ev_final:.1%}* (Mod: {ev_modele:+.1%} | Pin: {ev_pinnacle:+.1%})\n"
-               f"📊 Prob. modèle : *{p_modele:.1%}* (fair @ {1/p_modele:.2f})\n"
+               f"📊 Prob. finale : *{p_modele:.1%}* (fair @ {1/p_modele:.2f})\n"
                f"📏 Mise Kelly : *{mise_u} u*")
         await envoyer_telegram_async(session, msg)
 
@@ -3900,72 +3944,72 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
 # ==========================================
 # 🚀 5. FONCTIONS MATHS & xG
 # ==========================================
+def _moyenne_map(d: dict, defaut: float) -> float:
+    vals = [float(v) for v in (d or {}).values() if v]
+    return float(np.mean(vals)) if vals else defaut
+
+
 async def obtenir_xg_moyenne_async(session, team_id, l_id, saison_actuelle, sos_map, ligue_avg, venue='all', ligue_avg_def=None, sos_attack_map=None):
     """
-    Moteur Hybride : Gère le passage de témoin entre la saison passée et actuelle,
-    applique un shrinkage bayésien et une décroissance temporelle basée sur les jours réels.
-    ligue_avg      : moyenne buts MARQUÉS par match (cible shrinkage offensif)
-    ligue_avg_def  : moyenne buts ENCAISSÉS par match (cible shrinkage défensif)
-                     Si None → utilise ligue_avg (compatibilité ascendante).
-    sos_attack_map : buts marqués par équipe (force offensive adverse) pour normaliser xG défensif.
-                     Si None → fallback sur sos_map (compatibilité ascendante, sous-optimal).
+    Moteur Hybride (parité backtest reconstruire_xg_equipe) :
+    15 derniers matchs de la venue sur N + N-1, tri chronologique, repli venue 'all'
+    si < 5 matchs, normalisation SoS sur la moyenne toutes venues, décroissance
+    temporelle et shrinkage bayésien n_prior.
     Retourne (xg_off, xg_def, n_matchs_utilises).
     """
     if ligue_avg_def is None:
         ligue_avg_def = ligue_avg
+    ttl = max(1800.0, FOOT_MODEL_TTL_H * 1800.0)
     url_n = f"{URL_FOOTBALL}/fixtures?team={team_id}&league={l_id}&season={saison_actuelle}&status=FT"
-    data_n = await fetch_async(session, url_n, HEADERS_FB)
+    data_n = await fetch_cached(session, url_n, HEADERS_FB, ttl)
     matchs_n = data_n['response'] if data_n else []
 
-    matchs_totaux = matchs_n
-    if len(matchs_n) < 10:
-        saison_prev = saison_actuelle - 1
-        url_prev = f"{URL_FOOTBALL}/fixtures?team={team_id}&league={l_id}&season={saison_prev}&status=FT"
-        data_prev = await fetch_async(session, url_prev, HEADERS_FB)
-        if data_prev and data_prev['response']:
-            matchs_totaux = data_prev['response'] + matchs_n
+    def _filtre(ms):
+        if venue == 'home':
+            return [m for m in ms if m['teams']['home']['id'] == team_id]
+        if venue == 'away':
+            return [m for m in ms if m['teams']['away']['id'] == team_id]
+        return list(ms)
 
-    matchs_valides = matchs_totaux
-    if venue == 'home':
-        matchs_valides = [m for m in matchs_totaux if m['teams']['home']['id'] == team_id]
-    elif venue == 'away':
-        matchs_valides = [m for m in matchs_totaux if m['teams']['away']['id'] == team_id]
+    matchs_totaux = list(matchs_n)
+    if len(_filtre(matchs_n)) < 15:
+        url_prev = f"{URL_FOOTBALL}/fixtures?team={team_id}&league={l_id}&season={saison_actuelle - 1}&status=FT"
+        data_prev = await fetch_cached(session, url_prev, HEADERS_FB, ttl * 4)
+        if data_prev and data_prev.get('response'):
+            matchs_totaux = data_prev['response'] + matchs_totaux
+    matchs_totaux.sort(key=lambda m: m['fixture'].get('date') or "")
+    matchs_a_analyser = _filtre(matchs_totaux)[-15:]
 
-    matchs_a_analyser = matchs_valides[-15:]
-
-    # 🚨 LE FACTEUR PROMU : moins de 5 matchs en D1 sur 2 saisons = promu
+    if len(matchs_a_analyser) < 5 and venue != 'all':
+        la_all = (ligue_avg + ligue_avg_def) / 2
+        return await obtenir_xg_moyenne_async(
+            session, team_id, l_id, saison_actuelle, sos_map, la_all, venue='all',
+            ligue_avg_def=la_all, sos_attack_map=sos_attack_map,
+        )
     if len(matchs_a_analyser) < 5:
-        xg_off_promu = ligue_avg * 0.85
-        xg_def_promu = (ligue_avg_def or ligue_avg) * 1.25  # cible défensive, pas offensive
-        return (xg_off_promu, xg_def_promu, len(matchs_a_analyser))
+        return (ligue_avg * 0.85, (ligue_avg_def or ligue_avg) * 1.25, len(matchs_a_analyser))
 
     tp, tc, tw = 0.0, 0.0, 0.0
     ALPHA_DEGRADATION = 0.80
     maintenant_utc = datetime.now(timezone.utc)
+    _att_map = sos_attack_map if sos_attack_map else sos_map
+    base_def = _moyenne_map(sos_map, ligue_avg)
+    base_att = _moyenne_map(_att_map, ligue_avg)
 
     for i, m in enumerate(matchs_a_analyser):
         f_id = m['fixture']['id']
-        p, c = None, None
-
         async with db_lock:
             async with db_conn.execute("SELECT xg_p, xg_c, is_xg FROM xg_cache WHERE cle=?", (f"xg_{f_id}_{team_id}",)) as cursor:
                 db_res = await cursor.fetchone()
 
-        # Utiliser le cache seulement si les données sont des vrais xG (is_xg=1).
-        # Si is_xg=0 (buts comme proxy) et que la ligue fournit maintenant des xG,
-        # on invalide pour re-fetch les statistiques réelles.
         cache_valide = db_res and (db_res[2] == 1 or l_id in LIGUES_SANS_XG)
         if cache_valide:
             p, c = db_res[0], db_res[1]
         else:
-            # Par défaut : buts réels comme proxy (fallback garanti)
             is_h_team = (m['teams']['home']['id'] == team_id)
             p = float(m['goals']['home'] or 0) if is_h_team else float(m['goals']['away'] or 0)
             c = float(m['goals']['away'] or 0) if is_h_team else float(m['goals']['home'] or 0)
             used_real_xg = False
-
-            # Tentative d'obtenir les xG réels (Opta via API-Football)
-            # Skip pour les ligues connues sans xG : évite des appels API inutiles
             if l_id not in LIGUES_SANS_XG:
                 stats = await fetch_async(session, f"{URL_FOOTBALL}/fixtures/statistics?fixture={f_id}", HEADERS_FB)
                 if stats and stats.get('response'):
@@ -3974,22 +4018,16 @@ async def obtenir_xg_moyenne_async(session, team_id, l_id, saison_actuelle, sos_
                             (s['value'] for s in team_stat['statistics'] if s['type'] == 'expected_goals'),
                             None
                         )
-                        # L'API renvoie parfois "null" (str), None, "" ou un float en string
                         try:
                             xg_val = float(xg_raw) if xg_raw not in (None, 'null', '', 'None') else None
                         except (TypeError, ValueError):
                             xg_val = None
-
                         if xg_val is not None:
-                            # Remplacement individuel : on ne jette pas le xG valide
-                            # si l'autre équipe manque de donnée
                             if team_stat['team']['id'] == team_id:
                                 p = xg_val
-                                used_real_xg = True
                             else:
                                 c = xg_val
-                                used_real_xg = True
-
+                            used_real_xg = True
             async with db_lock:
                 await db_conn.execute(
                     "INSERT OR REPLACE INTO xg_cache (cle, xg_p, xg_c, is_xg, timestamp) VALUES (?, ?, ?, ?, ?)",
@@ -3997,105 +4035,113 @@ async def obtenir_xg_moyenne_async(session, team_id, l_id, saison_actuelle, sos_
                 )
                 await db_conn.commit()
 
-        # Décroissance temporelle (demi-vie xG via foot_params, défaut 46 j)
         try:
             match_date = datetime.fromisoformat(m['fixture']['date'].replace('Z', '+00:00'))
             days_ago = max(0, (maintenant_utc - match_date).days)
         except Exception:
-            days_ago = (len(matchs_a_analyser) - 1 - i) * 7  # fallback : 1 match/semaine
+            days_ago = (len(matchs_a_analyser) - 1 - i) * 7
         weight = np.exp(-xg_decay_rate(l_id) * days_ago)
-
         if m['league']['season'] < saison_actuelle:
             weight *= ALPHA_DEGRADATION
 
         opp_id = m['teams']['away']['id'] if m['teams']['home']['id'] == team_id else m['teams']['home']['id']
-        # ratio_def : force défensive de l'adversaire (buts concédés / moy.) → normalise notre attaque
-        # ratio_att : force offensive de l'adversaire (buts marqués / moy.)  → normalise notre défense
-        ratio_def = max(0.6, min(1.6, sos_map.get(opp_id, ligue_avg) / (ligue_avg or 1)))
-        _att_map  = sos_attack_map if sos_attack_map else sos_map
-        ratio_att = max(0.6, min(1.6, _att_map.get(opp_id, ligue_avg) / (ligue_avg or 1)))
-
-        tp += (p / ratio_def) * weight   # si adversaire défense faible → on a marqué facile → normalise DOWN
-        tc += (c / ratio_att) * weight   # si adversaire attaque forte  → on a encaissé normal → normalise DOWN
+        ratio_def = max(0.6, min(1.6, sos_map.get(opp_id, base_def) / (base_def or 1)))
+        ratio_att = max(0.6, min(1.6, _att_map.get(opp_id, base_att) / (base_att or 1)))
+        tp += (p / ratio_def) * weight
+        tc += (c / ratio_att) * weight
         tw += weight
 
     xg_off_brut = tp / tw
     xg_def_brut = tc / tw
-
-    # --- 🎯 SHRINKAGE BAYÉSIEN ADAPTATIF (James-Stein) ---
-    # Régresse les estimations vers la moyenne de ligue pour éviter la sur-réaction
-    # aux petits échantillons (ex: 5-8 matchs en début de saison).
-    # N_PRIOR varie selon la ligue : plus elle est petite / données peu fiables → prior élevé.
-    n_prior = get_n_prior(l_id)
     n = len(matchs_a_analyser)
-    w_equipe = n / (n + n_prior)
-    w_ligue  = 1.0 - w_equipe
-
-    xg_off = w_equipe * xg_off_brut + w_ligue * ligue_avg
-    xg_def = w_equipe * xg_def_brut + w_ligue * ligue_avg_def
-
+    w_equipe = n / (n + get_n_prior(l_id))
+    xg_off = w_equipe * xg_off_brut + (1.0 - w_equipe) * ligue_avg
+    xg_def = w_equipe * xg_def_brut + (1.0 - w_equipe) * ligue_avg_def
     return (xg_off, xg_def, n)
+
+
+def _fusionner_groupes_standings(groupes: list) -> list:
+    """Toutes les poules / conférences / phases (MLS, splits) → 1 entrée par équipe (max matchs)."""
+    par_equipe: dict = {}
+    for grp in groupes or []:
+        for t in grp or []:
+            tid = (t.get('team') or {}).get('id')
+            if tid is None:
+                continue
+            prev = par_equipe.get(tid)
+            if prev is None or (t['all']['played'] or 0) > (prev['all']['played'] or 0):
+                par_equipe[tid] = t
+    return sorted(par_equipe.values(), key=lambda t: t.get('points') or 0, reverse=True)
+
+
+def _moyennes_venue_standings(standings: list) -> tuple[float | None, float | None, int]:
+    n_home = sum(t['home']['played'] or 0 for t in standings)
+    n_away = sum(t['away']['played'] or 0 for t in standings)
+    if not n_home or not n_away:
+        return None, None, 0
+    m_dom = sum(t['home']['goals']['for'] or 0 for t in standings) / n_home
+    m_ext = sum(t['away']['goals']['for'] or 0 for t in standings) / n_away
+    return m_dom, m_ext, n_home
+
 
 async def actualiser_stats_ligue(session, ligue_cfg, season):
     cle = f"{ligue_cfg['id']}_{season}"
-
-    # 🛡️ Cache de 12 heures : économise ~4500 requêtes API par jour !
     if cle in cache_standings and datetime.now(timezone.utc) < cache_standings[cle]['expire']:
         return cache_standings[cle]['data']
 
-    # Ligues européennes en off-season (juin-juillet) : inutile d'interroger l'API
     mois = datetime.now().month
     is_euro = not any(
         mot in ligue_cfg['nom']
         for mot in [
             "Brésil", "Allsvenskan", "MLS", "Eliteserien",
             "Super League", "Bundesliga AT", "Superliga", "Ekstraklasa",
+            "A-League", "Superettan", "Veikkausliiga", "Irlande", "J1", "K League",
+            "Argentine", "Chili", "Liga MX",
         ]
     )
     if is_euro and mois in (6, 7):
-        log_info(f"💤 {ligue_cfg['nom']} : off-season (Coupe du Monde / intersaison). Ignorée jusqu'en août.")
+        log_info(f"💤 {ligue_cfg['nom']} : off-season. Ignorée jusqu'en août.")
         return None
 
     async def _fetch_standings(s):
-        """Interroge /standings pour la saison s. Retourne la liste standings ou None."""
         url = f"{URL_FOOTBALL}/standings?league={ligue_cfg['id']}&season={s}"
         response = await fetch_async(session, url, HEADERS_FB)
-        if not response or not response.get('response') or len(response['response']) == 0:
+        if not response or not response.get('response'):
             return None
-        data = response['response']
-        league_data = data[0].get('league', {})
-        if not league_data.get('standings') or len(league_data['standings']) == 0:
-            return None
-        return league_data['standings'][0]
+        league_data = response['response'][0].get('league', {})
+        fusion = _fusionner_groupes_standings(league_data.get('standings') or [])
+        return fusion or None
 
     try:
         standings = await _fetch_standings(season)
         saison_utilisee = season
-
         if standings is None:
-            # Fallback : essayer la saison précédente (utile en début de saison ou World Cup break)
             standings = await _fetch_standings(season - 1)
             saison_utilisee = season - 1
             if standings is not None:
-                log_info(f"⚠️ {ligue_cfg['nom']} : saison {season} vide — utilisation de la saison {season-1} (pause/début de saison).")
+                log_info(f"⚠️ {ligue_cfg['nom']} : saison {season} vide — utilisation de la saison {season-1}.")
             else:
                 log_info(f"❌ {ligue_cfg['nom']} : aucune donnée standings pour {season} ni {season-1}.")
                 return None
 
-        if len(standings) < 10:
-            avg = ligue_cfg.get('avg_goals', 1.3)
-            return ({t['team']['id']: avg for t in standings},
-                    {t['team']['id']: avg for t in standings},
-                    {t['team']['id']: 1.0 for t in standings}, {}, avg, avg * 0.85)
+        if len(standings) < 8:
+            log_info(f"⚠️ {ligue_cfg['nom']} : classement incomplet ({len(standings)} équipes) — ligue ignorée ce cycle.")
+            return None
+
+        m_dom_l, m_ext_l, n_matchs = _moyennes_venue_standings(standings)
+        if saison_utilisee == season:
+            prev = await _fetch_standings(season - 1)
+            if prev:
+                p_dom, p_ext, _ = _moyennes_venue_standings(prev)
+                m_dom_l = fmc.moyenne_avec_prior(m_dom_l, n_matchs, p_dom)
+                m_ext_l = fmc.moyenne_avec_prior(m_ext_l, n_matchs, p_ext)
+        if not m_dom_l or not m_ext_l:
+            return None
 
         pts_c1 = standings[min(ligue_cfg['c1']-1, len(standings)-1)]['points']
         pts_rel = standings[min(ligue_cfg['rel']-1, len(standings)-1)]['points']
         pts_euro = standings[min(ligue_cfg['euro']-1, len(standings)-1)]['points'] if ligue_cfg.get('euro') else None
 
-        m_dom_l = sum(t['home']['goals']['for'] for t in standings) / (sum(t['home']['played'] for t in standings) or 1)
-        m_ext_l = sum(t['away']['goals']['for'] for t in standings) / (sum(t['away']['played'] for t in standings) or 1)
-
-        # Moyenne de buts encaissés par match dans la ligue (pour le PDO défensif)
         league_avg_gf = (m_dom_l + m_ext_l) / 2
         league_avg_ga = sum(t['all']['goals']['against'] for t in standings) / (sum(t['all']['played'] for t in standings) or 1)
 
@@ -4103,35 +4149,20 @@ async def actualiser_stats_ligue(session, ligue_cfg, season):
         for team in standings:
             t_id = team['team']['id']
             j = team['all']['played'] or 1
-            # Distance minimale à un enjeu de classement : titre/promo (c1), place européenne (euro) ou relégation (rel).
-            # Auparavant seuls c1/rel étaient pris en compte : les équipes en course pour l'Europe
-            # (souvent en milieu de tableau, loin du podium et de la zone rouge) restaient à tort neutres.
             enjeux = [pts_c1, pts_rel] + ([pts_euro] if pts_euro is not None else [])
             d = min(abs(team['points'] - p_enjeu) for p_enjeu in enjeux)
             mot[t_id] = 1.0 + (0.10 * (1/(d+1))) if d <= 4 else (0.95 if d > 12 else 1.0)
-            sos[t_id]        = team['all']['goals']['against'] / j  # buts concédés : force défensive adverse (normalise notre attaque)
-            sos_attack[t_id] = team['all']['goals']['for']     / j  # buts marqués  : force offensive adverse (normalise notre défense)
-
-            # PDO-proxy : combine sur-performance offensive ET défensive
-            # gf_ratio > 1 = équipe qui marque plus que la moyenne (peut être chanceuse)
-            # ga_ratio > 1 = équipe qui encaisse plus que la moyenne (peut être malchanceuse)
-            # pdo > 1 = équipe qui sur-performe → correction vers le bas (régression à la moyenne)
-            gf_ratio = (team['all']['goals']['for'] / j) / (league_avg_gf or 1)
-            ga_ratio = (team['all']['goals']['against'] / j) / (league_avg_ga or 1)
-            pdo = (gf_ratio + (2.0 - ga_ratio)) / 2.0
-            luck[t_id] = 1.0 - (pdo - 1.0) * 0.30
+            sos[t_id] = team['all']['goals']['against'] / j
+            sos_attack[t_id] = team['all']['goals']['for'] / j
+            luck[t_id] = fmc.facteur_luck(
+                team['all']['goals']['for'] / j, team['all']['goals']['against'] / j,
+                league_avg_gf, league_avg_ga,
+            )
 
         resultat = (sos, sos_attack, mot, luck, m_dom_l, m_ext_l)
-
-        # --- ρ DYNAMIQUE : estimation MLE saison courante ---
-        # Lance en tâche de fond pour ne pas bloquer le scan si < 30 matchs.
-        rho_mle = await estimer_rho_saison(ligue_cfg['id'], saison_utilisee, m_dom_l, m_ext_l)
-        if rho_mle is not None:
-            RHO_DYNAMIQUE[(ligue_cfg['id'], saison_utilisee)] = rho_mle
-
         cache_standings[cle] = {
             'data': resultat,
-            'expire': datetime.now(timezone.utc) + timedelta(hours=12)  # UTC-aware, cohérent
+            'expire': datetime.now(timezone.utc) + timedelta(hours=12),
         }
         return resultat
     except Exception as e:
@@ -4145,9 +4176,8 @@ def generer_matrice_dixon(l_dom, l_ext, ligue_id=None, saison=None):
     Taille dynamique : couvre 99.8% de la masse Poisson (min 10, max 15) pour éviter
     la troncature sur les ligues à fort volume de buts (Bundesliga, Eredivisie, λ ≥ 3.5).
     """
-    rho = (RHO_DYNAMIQUE.get((ligue_id, saison))
-           or get_rho_fallback(ligue_id) if ligue_id
-           else RHO_DEFAULT)
+    rho_fb = get_rho_fallback(ligue_id) if ligue_id else RHO_DEFAULT
+    rho = fmc.choisir_rho(RHO_DYNAMIQUE.get((ligue_id, saison)), rho_fb)
     max_goals = max(10, min(int(np.ceil(poisson.ppf(0.998, max(l_dom, l_ext)))) + 1, 15))
     p_d = [poisson.pmf(i, l_dom) for i in range(max_goals)]
     p_e = [poisson.pmf(i, l_ext) for i in range(max_goals)]
@@ -4297,6 +4327,9 @@ def calculer_kelly_total(matrice, ligne, is_over, cote):
 # 🔄 6. BOUCLE PRINCIPALE
 # ==========================================
 
+_dernier_purge_xi: datetime | None = None
+
+
 def nettoyer_caches_memoire():
     """Vide la RAM en supprimant les vieilles données."""
     maintenant = datetime.now(timezone.utc)
@@ -4321,7 +4354,18 @@ def nettoyer_caches_memoire():
     for k in cles_dc:
         del DC_PARAMS[k]
 
-    log_info(f"🧹 Nettoyage RAM : {len(cles_matchs_a_supprimer)} matchs, "
+    for id_m in [k for k in _CACHE_MODELE if k not in cache_heures_matchs]:
+        del _CACHE_MODELE[id_m]
+    global _dernier_purge_xi
+    if _dernier_purge_xi is None or (maintenant - _dernier_purge_xi).total_seconds() > FOOT_MODEL_TTL_H * 3600:
+        _cache_xi_type.clear()
+        _cache_injuries_ids.clear()
+        _cache_calendrier_equipe.clear()
+        _dernier_purge_xi = maintenant
+    n_fetch = _purger_cache_fetch()
+    _purger_snapshots_memoire()
+
+    log_info(f"🧹 Nettoyage RAM : {n_fetch} réponses API, {len(cles_matchs_a_supprimer)} matchs, "
              f"{len(cles_standings_a_supprimer)} ligues, "
              f"{len(cles_rho)} ρ et {len(cles_dc)} DC params purgés.")
 
@@ -4335,25 +4379,34 @@ async def traiter_une_ligue(session, ligue) -> int:
     if not stats:
         return 0
 
-    mkts_odds = ",".join(sorted(FOOT_MARCHES_ACTIFS)) or "spreads,totals"
+    # Snapshots : toujours spreads + totals (historique complet même si un marché est coupé)
     url_cotes = (
         f"https://api.the-odds-api.com/v4/sports/{ligue['key']}/odds/"
-        f"?apiKey={API_ODDS_KEY}&regions=eu&markets={mkts_odds}"
+        f"?apiKey={API_ODDS_KEY}&regions=eu&markets=spreads,totals"
     )
     cotes = await fetch_async(session, url_cotes)
+    n_snap = await enregistrer_snapshots_ligue(ligue, cotes)
+    if n_snap:
+        logging.info(f"[SNAP] {ligue['nom']} : {n_snap} changement(s) de cote")
+
+    jours = 7 if FOOT_SCAN_HEURES_MAX <= 0 else max(1, min(10, int(np.ceil(FOOT_SCAN_HEURES_MAX / 24.0)) + 1))
     date_deb = datetime.now().strftime('%Y-%m-%d')
-    date_fin = (datetime.now() + timedelta(days=7)).strftime('%Y-%m-%d')
-    matchs = await fetch_async(session, f"{URL_FOOTBALL}/fixtures?league={ligue['id']}&season={saison_correcte}&from={date_deb}&to={date_fin}&timezone=Europe/Paris", HEADERS_FB)
+    date_fin = (datetime.now() + timedelta(days=jours)).strftime('%Y-%m-%d')
+    matchs = await fetch_cached(
+        session,
+        f"{URL_FOOTBALL}/fixtures?league={ligue['id']}&season={saison_correcte}&from={date_deb}&to={date_fin}&timezone=Europe/Paris",
+        HEADERS_FB, FOOT_FIXTURES_TTL_MIN * 60.0,
+    )
 
-    n_matchs = len(matchs.get('response', [])) if matchs else 0
-    if n_matchs:
-        log_info(f"🔎 {ligue['nom']} : {n_matchs} match(s) dans les 7 prochains jours.")
+    a_venir = [
+        m for m in (matchs.get('response', []) if matchs else [])
+        if (m.get('fixture') or {}).get('status', {}).get('short') in ("NS", "TBD")
+    ]
+    n_matchs = len(a_venir)
 
-    if isinstance(cotes, list) and matchs and 'response' in matchs:
-        # Traitement par lots de 5 matchs pour limiter les pics de requêtes API
-        # et préserver le quota journalier (100 req/j sur plan gratuit).
+    if isinstance(cotes, list) and a_venir:
         MATCH_BATCH = 5
-        all_matchs = matchs['response']
+        all_matchs = a_venir
         for i in range(0, len(all_matchs), MATCH_BATCH):
             chunk = all_matchs[i:i + MATCH_BATCH]
             chunk_tasks = [analyser_un_match(session, m, ligue, saison_correcte, *stats, cotes) for m in chunk]
@@ -4362,7 +4415,7 @@ async def traiter_une_ligue(session, ligue) -> int:
                 if isinstance(res, Exception):
                     log_info(f"⚠️ Match ignoré suite à une erreur de donnée : {res}")
             if i + MATCH_BATCH < len(all_matchs):
-                await asyncio.sleep(2)  # Respiration entre lots
+                await asyncio.sleep(0.5)
         _maj_clv_skips_foot(ligue, cotes)
 
     return n_matchs
@@ -4733,26 +4786,6 @@ def _cfg_ligue_depuis_tag(ligue_tag: str):
                  or ligue_nom.endswith(l['nom'].split()[-1])), None)
 
 
-async def _mins_prochain_kickoff_pending() -> float | None:
-    """Minutes avant le prochain KO d'un pari PENDING (pour accélérer le scan)."""
-    async with db_lock:
-        async with db_conn.execute(
-            "SELECT kickoff FROM paris_log WHERE statut='PENDING' AND kickoff IS NOT NULL"
-        ) as cursor:
-            rows = await cursor.fetchall()
-    now = datetime.now(timezone.utc)
-    prochains = []
-    for (kickoff,) in rows:
-        try:
-            ko_dt = datetime.fromisoformat(kickoff.replace('Z', '+00:00'))
-            mins = (ko_dt - now).total_seconds() / 60
-            if mins > 0:
-                prochains.append(mins)
-        except Exception:
-            pass
-    return min(prochains) if prochains else None
-
-
 async def tracker_clv_async(session):
     """
     Tracker CLV dédié — tourne au début (et fin) de chaque cycle.
@@ -4793,6 +4826,9 @@ async def tracker_clv_async(session):
                     continue
             except Exception:
                 pass
+
+        if mins_avant is not None and mins_avant > FOOT_CLV_TRACK_HEURES * 60:
+            continue
 
         if not eq_dom or not eq_ext:
             sans_meta.append((id_m, equipe, handicap, ligue_tag, mins_avant, clv_fail_notifie))
@@ -4872,6 +4908,9 @@ async def tracker_clv_async(session):
             clv_val = round((cote_prise / cote_actuelle) - 1, 4)
             h_pin = float(outcome.get('point', handicap))
             ligne_exacte = _ligne_clv_exacte(handicap, h_pin)
+            cote_close_nv, p_nv_close, clv_nv = _clv_novig_cloture(
+                _market, outcome, mk, cote_prise, ligne_exacte,
+            )
 
             envoyer_alerte, label_alerte, new_notifie = False, "", clv_notifie
             if mins_avant is not None:
@@ -4882,8 +4921,11 @@ async def tracker_clv_async(session):
             async with db_lock:
                 await db_conn.execute(
                     """UPDATE paris_log SET cote_cloture=?, clv=?, clv_notifie=?,
-                       clv_fail_notifie=0 WHERE id_match=? AND equipe=? AND handicap=?""",
-                    (cote_actuelle, clv_val, new_notifie, id_m, equipe, handicap),
+                       clv_fail_notifie=0, ligne_cloture=?, ligne_changee=?,
+                       p_novig_cloture=?, clv_novig=?
+                       WHERE id_match=? AND equipe=? AND handicap=?""",
+                    (cote_actuelle, clv_val, new_notifie, h_pin, int(not ligne_exacte),
+                     p_nv_close, clv_nv, id_m, equipe, handicap),
                 )
                 await db_conn.commit()
             mises_a_jour += 1
@@ -4912,6 +4954,40 @@ async def tracker_clv_async(session):
     if mises_a_jour:
         log_info(f"[CLV] {mises_a_jour} paris mis à jour.")
     return mises_a_jour
+
+
+def _clv_novig_cloture(market, outcome, market_key: str, cote_prise: float, ligne_exacte: bool):
+    """
+    (cote clôture no-vig, p no-vig, CLV no-vig). CLV no-vig = cote_prise × p_novig − 1
+    (EV du pari au prix juste de clôture). None si ligne différente : on ne compare pas −0.5 à −0.75.
+    """
+    if not ligne_exacte or not market:
+        return None, None, None
+    try:
+        nom = str(outcome['name'])
+        h = float(outcome.get('point', 0))
+        prix = float(outcome['price'])
+    except (KeyError, TypeError, ValueError):
+        return None, None, None
+    partner = None
+    for o in market.get('outcomes', []):
+        if str(o.get('name')) == nom:
+            continue
+        try:
+            hp = float(o.get('point', 0))
+        except (TypeError, ValueError):
+            continue
+        cible = h if market_key == 'totals' else -h
+        if abs(hp - cible) < 0.01:
+            partner = float(o['price'])
+            break
+    if not partner:
+        return None, None, None
+    c_nv = cote_fair_2way(prix, partner)
+    if not c_nv or c_nv <= 1.0:
+        return None, None, None
+    p_nv = 1.0 / c_nv
+    return round(c_nv, 4), round(p_nv, 4), round(cote_prise * p_nv - 1.0, 4)
 
 
 async def _alerter_echec_clv(session, bet: dict, reason: str, reset_fail: bool = True):
@@ -4965,8 +5041,11 @@ async def lancer_scan_global_async() -> int:
             batch = CHAMPIONNATS[i:i+BATCH_SIZE]
             resultats = await asyncio.gather(*[traiter_une_ligue(session, l) for l in batch])
             matchs_detectes += sum(r or 0 for r in resultats)
-            await asyncio.sleep(10)  # Rate-limit entre les batches
+            await asyncio.sleep(1)
 
+        n_skips = flush_skips_foot()
+        if n_skips:
+            logging.info(f"[SKIPS] {n_skips} ligne(s) journal mises à jour")
         await exporter_historique_csv()
         publier_skips(FICHIER_SKIPS_FOOT)
 
@@ -4984,39 +5063,9 @@ async def lancer_scan_global_async() -> int:
     return matchs_detectes
 
 
-def calculer_pause(matchs_detectes: int, mins_pending_ko: float | None = None) -> int:
-    """
-    Durée de pause adaptative selon l'activité détectée.
-
-    Logique :
-      • Pari PENDING dans < 2h   →  5 min  (suivi CLV rapproché)
-      • Matchs dans les 2h       →  5 min  (mode actif)
-      • Pari PENDING dans < 6h   → 10 min
-      • Matchs dans 2-24h        → 15 min  (mode veille)
-      • Aucun match aujourd'hui  → 60 min  (mode économie)
-    """
-    now_utc = datetime.now(timezone.utc)
-    prochains = []
-    for dt in cache_heures_matchs.values():
-        dt_aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-        if dt_aware > now_utc:
-            prochains.append(dt_aware)
-
-    if mins_pending_ko is not None:
-        if mins_pending_ko <= 120:
-            return 300
-        if mins_pending_ko <= 360:
-            return 600
-
-    if prochains:
-        mins_prochain = (min(prochains) - now_utc).total_seconds() / 60
-        if mins_prochain <= 120:
-            return 300
-        if mins_prochain <= 1440:
-            return 900
-    if matchs_detectes > 0:
-        return 900
-    return 3600
+def calculer_pause(duree_cycle_s: float) -> int:
+    """Cadence fixe FOOT_SCAN_INTERVAL_SEC entre deux débuts de cycle (min 30 s de pause)."""
+    return int(max(30.0, FOOT_SCAN_INTERVAL_SEC - duree_cycle_s))
 
 
 async def main_loop():
@@ -5032,9 +5081,12 @@ async def main_loop():
 
     log_info("🚀 Démarrage du Superviseur Sniper Football V25 Gold (aiosqlite)...")
     log_info(
-        f"⏱️ Fenêtre prise de paris : H-{FOOT_SCAN_HEURES_MAX:.0f} → H-{FOOT_SCAN_HEURES_MIN:.0f} "
-        f"(parité backtest H-24)"
+        f"⏱️ Fenêtre prise de paris : "
+        f"{'ouverture Pinnacle' if FOOT_SCAN_HEURES_MAX <= 0 else f'H-{FOOT_SCAN_HEURES_MAX:.0f}'}"
+        f" → H-{FOOT_SCAN_HEURES_MIN:g} | scan toutes les {FOOT_SCAN_INTERVAL_SEC}s "
+        f"| cache modèle {FOOT_MODEL_TTL_H:g}h | snapshots {'on' if FOOT_SNAPSHOTS_ACTIF else 'off'}"
     )
+    log_info(f"🧬 Version modèle : {VERSION_MODELE}")
     if FOOT_CLV_ALERT_MOYENNE:
         log_info(
             f"📡 Alerte CLV moyenne : seuil {FOOT_CLV_ALERT_SEUIL:+.0%} "
@@ -5045,8 +5097,7 @@ async def main_loop():
     )
     if FOOT_AH_LIGUES_EXCLUES:
         log_info(
-            f"🚫 AH ligues gelées (ids) : {sorted(FOOT_AH_LIGUES_EXCLUES)} "
-            f"(MLS/Allsvenskan/Eliteserien/LaLiga2 par défaut)"
+            f"🚫 AH ligues gelées (ids) : {sorted(FOOT_AH_LIGUES_EXCLUES)}"
         )
     if FOOT_TOTALS_LIGUES_EXCLUES:
         log_info(f"🚫 Totals ligues gelées (ids) : {sorted(FOOT_TOTALS_LIGUES_EXCLUES)}")
@@ -5087,7 +5138,8 @@ async def main_loop():
         )
     if FOOT_STEAM_ACTIF:
         log_info(
-            f"📉 Steam AH : ref ≥{FOOT_STEAM_MIN_AGE_MIN} min, "
+            f"📉 Steam (AH{' + totals' if FOOT_STEAM_TOTALS_ACTIF else ''}) : "
+            f"ref {FOOT_STEAM_FENETRE_MIN} min (min {FOOT_STEAM_MIN_AGE_MIN}), "
             f"block ≥{FOOT_STEAM_BLOCK_PCT:.0%}, "
             f"warn ≥{FOOT_STEAM_WARN_PCT:.0%} (+{FOOT_STEAM_EV_EXTRA:.0%} EV) "
             f"— live only (pas de BT)"
@@ -5096,12 +5148,12 @@ async def main_loop():
         log_info(
             f"⚖️ Shrink AH : {FOOT_AH_SHRINK_W:.0%} modèle + "
             f"{1.0 - FOOT_AH_SHRINK_W:.0%} no-vig Pinnacle "
-            f"(remplace blend poids_dyn sur AH ; totaux inchangés)"
+            f"| totals : {'shrink ' + format(fmc.FOOT_TOTALS_SHRINK_W, '.0%') if fmc.FOOT_TOTALS_SHRINK_ACTIF else 'sans shrink'}"
         )
     if FOOT_AH_MAX_DESACCORD > 0:
         log_info(
             f"🎯 Filtre désaccord AH : skip si |p_modèle−p_Pin| > "
-            f"{FOOT_AH_MAX_DESACCORD:.0%} (avant shrink ; totaux inchangés)"
+            f"{FOOT_AH_MAX_DESACCORD:.0%} | totals {fmc.FOOT_TOTALS_MAX_DESACCORD:.0%} (avant shrink)"
         )
     if FOOT_XI_PROBABLE_ACTIF:
         xi_mode = (
@@ -5197,26 +5249,12 @@ async def main_loop():
                 dernier_dc = maintenant
                 log_info("🧮 Paramètres DC complets recalculés pour toutes les ligues.")
 
+            debut_cycle = time.monotonic()
             matchs = await lancer_scan_global_async()
-            mins_ko = await _mins_prochain_kickoff_pending()
-            mins_xi = await _mins_prochain_xi_audit()
-            mins_suivi = None
-            for m in (mins_ko, mins_xi):
-                if m is not None:
-                    mins_suivi = m if mins_suivi is None else min(mins_suivi, m)
-            pause = calculer_pause(matchs, mins_pending_ko=mins_suivi)
-            pause_label = f"{pause//60} min" if pause >= 60 else f"{pause}s"
-            log_info(f"😴 Pause adaptative : {pause_label} "
-                     f"({'mode actif' if pause == 300 else 'mode veille' if pause == 900 else 'mode économie'}).")
-            if mins_suivi is not None and mins_suivi <= 120 and pause >= 180:
-                demi = pause // 2
-                await asyncio.sleep(demi)
-                async with aiohttp.ClientSession() as session:
-                    await tracker_clv_async(session)
-                    await verifier_xi_audit_async(session)
-                await asyncio.sleep(pause - demi)
-            else:
-                await asyncio.sleep(pause)
+            duree = time.monotonic() - debut_cycle
+            pause = calculer_pause(duree)
+            log_info(f"😴 Cycle {duree:.0f}s ({matchs} match(s) à venir) — prochain scan dans {pause}s.")
+            await asyncio.sleep(pause)
         except Exception as e:
             log_info(f"⚠️ Erreur Critique : {e}")
             await asyncio.sleep(60)
