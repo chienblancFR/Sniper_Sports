@@ -326,7 +326,7 @@ if st.sidebar.button("🔄 Rafraîchir les données", use_container_width=True):
 
 section = st.sidebar.radio(
     "Navigation",
-    ["📡 Live Performance", "📐 CLV & Suivi", "🔬 Back-test Historique"],
+    ["📡 Live Performance", "📐 CLV & Suivi", "🧪 Analyse stratégie", "🔬 Back-test Historique"],
     key="dash_section",
 )
 
@@ -550,6 +550,18 @@ elif section == "📐 CLV & Suivi":
         url_snapshots=URL_SNAPSHOTS,
         chemins_snapshots=_candidats_fichiers("snapshots_foot.csv"),
     )
+
+elif section == "🧪 Analyse stratégie":
+    if statut_chargement != "ok" or df.empty:
+        st.warning(f"Journal live indisponible : {src_live}")
+        st.stop()
+    from analyse_strategie import afficher_onglet_strategie
+    st.sidebar.markdown("---")
+    df_strat = filtre_temporel_sidebar(df, key_prefix="foot_strat")
+    df_strat = filtre_ligue_sidebar(df_strat, key="foot_strat_ligue")
+    df_strat = filtre_marche_sidebar(df_strat, key="foot_strat_marche")
+    st.header("🧪 Analyse stratégie — CLV, résultats réels, variance")
+    afficher_onglet_strategie(df_strat, "foot", unite="U")
 
 elif section == "🔬 Back-test Historique":
     if statut_bt == "missing":

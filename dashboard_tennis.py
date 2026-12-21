@@ -353,6 +353,13 @@ with st.sidebar.expander(
 st.sidebar.markdown("---")
 st.sidebar.header("🎯 Filtres Live")
 
+vue = st.sidebar.radio("Vue", ["📊 Dashboard", "🧪 Analyse stratégie"], key="tennis_vue", horizontal=True)
+if vue == "🧪 Analyse stratégie":
+    from analyse_strategie import afficher_onglet_strategie
+    st.header("🧪 Analyse stratégie — CLV, résultats réels, variance")
+    afficher_onglet_strategie(filtre_temporel_sidebar(df, key_prefix="tennis_strat"), "tennis", unite="U")
+    st.stop()
+
 df_live = filtre_temporel_sidebar(df, key_prefix="tennis")
 df_live = filtre_marche_sidebar(
     df_live, key="tennis_marche", label_tous="Tous les Marchés"

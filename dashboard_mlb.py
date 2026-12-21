@@ -256,6 +256,13 @@ with st.sidebar.expander("🔍 Diagnostic données", expanded=(n_attente_raw == 
 st.sidebar.markdown("---")
 st.sidebar.header("🎯 Filtres Live")
 
+vue = st.sidebar.radio("Vue", ["📊 Dashboard", "🧪 Analyse stratégie"], key="mlb_vue", horizontal=True)
+if vue == "🧪 Analyse stratégie":
+    from analyse_strategie import afficher_onglet_strategie
+    st.header("🧪 Analyse stratégie — CLV, résultats réels, variance")
+    afficher_onglet_strategie(filtre_temporel_sidebar(df, key_prefix="mlb_strat"), "mlb", unite="U")
+    st.stop()
+
 df_live = filtre_temporel_sidebar(df, key_prefix="mlb")
 
 if not df_live.empty and "Segment" in df_live.columns:
