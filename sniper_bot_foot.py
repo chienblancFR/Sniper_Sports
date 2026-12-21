@@ -8,6 +8,16 @@ from datetime import datetime, timedelta, timezone
 from config_env import load_project_env
 
 load_project_env("foot")
+from skips_journal import (
+    actualiser_clv as skips_actualiser_clv,
+    chemin_skips,
+    enregistrer_skip,
+    marquer_pris as skips_marquer_pris,
+    publier_skips,
+    regler_skips,
+    skips_actif,
+    skips_edge_min_pct,
+)
 from odds_devig import cote_fair_2way
 from foot_params import RHO_DEFAULT, get_dc_half_life_days, get_dc_xg_blend, get_n_prior, get_rho_fallback, xg_decay_rate
 from utils import (
@@ -164,6 +174,31 @@ FOOT_P1_AH = _env_bool("FOOT_P1_AH", True)
 FOOT_EV_MAX_AH = float(os.environ.get("FOOT_EV_MAX_AH", "0.09"))
 FOOT_EV_MIN_AH_TIER = _env_bool("FOOT_EV_MIN_AH_TIER", True)
 FOOT_AH_MAX_LIGUE_SAISON = int(os.environ.get("FOOT_AH_MAX_LIGUE_SAISON", "0"))
+
+# Kill-switch marchés (comme NHL_MARCHES_ACTIFS) — spreads, totals
+FOOT_MARCHES_ACTIFS = {
+    m.strip().lower()
+    for m in os.environ.get("FOOT_MARCHES_ACTIFS", "spreads,totals").split(",")
+    if m.strip()
+} & {"spreads", "totals"}
+
+# Gel AH par ligue (IDs API-Football) — live bilan : MLS, Allsvenskan, Eliteserien, LaLiga 2
+FOOT_AH_LIGUES_EXCLUES = {
+    int(x.strip())
+    for x in os.environ.get("FOOT_AH_LIGUES_EXCLUES", "").split(",")
+    if x.strip().isdigit()
+}
+
+# Preset P1 totals (resserrer volume automne) — EV max + tier EV min
+FOOT_P1_TOTALS = _env_bool("FOOT_P1_TOTALS", True)
+FOOT_EV_MAX_TOTALS = float(os.environ.get("FOOT_EV_MAX_TOTALS", "0.09"))
+FOOT_EV_MIN_TOTALS_TIER = _env_bool("FOOT_EV_MIN_TOTALS_TIER", True)
+# Gel totals optionnel (IDs) — vide par défaut ; P1 totals suffit en premier
+FOOT_TOTALS_LIGUES_EXCLUES = {
+    int(x.strip())
+    for x in os.environ.get("FOOT_TOTALS_LIGUES_EXCLUES", "").split(",")
+    if x.strip().isdigit()
+}
 _CALIB_AH_STORE: dict = {}
 
 # Filtre fatigue / congestion / coupe Europe — AH only (totaux inchangés)
@@ -1789,6 +1824,8 @@ async def alerter_clv_moyenne_degradee(session) -> None:
         f"(n={fenetre}, seuil={FOOT_CLV_ALERT_SEUIL:+.0%})"
     )
 
+SKIPS_NOM_FOOT = "journal_skips_foot.csv"
+FICHIER_SKIPS_FOOT = chemin_skips(SKIPS_NOM_FOOT)
 HISTORIQUE_CSV_LOCAL = "historique_sniper.csv"
 PA_DATA_DIR = "/home/chienblanc/data"
 HISTORIQUE_CSV_PA = f"{PA_DATA_DIR}/{HISTORIQUE_CSV_LOCAL}"
@@ -2033,18 +2070,34 @@ async def compter_ah_ligue_saison(conn, ligue_nom: str, saison: int) -> int:
 
 def _bornes_ev_marche(market_key: str, ligue: dict, bump_rotation: float) -> tuple[float, float]:
     """
-    EV min/max par marché. Preset P1 (FOOT_P1_AH) : AH plafonné à FOOT_EV_MAX_AH
-    et EV min par tier ligue ; totaux inchangés (ev_min/max ligue).
+    EV min/max par marché.
+    P1 AH : EV max FOOT_EV_MAX_AH + EV min tier.
+    P1 totals : EV max FOOT_EV_MAX_TOTALS + EV min tier (même grille Top/Mid/Niche).
     """
     if market_key == 'spreads' and FOOT_P1_AH:
         if FOOT_EV_MIN_AH_TIER:
             ev_lo = get_ev_min_spreads_ligue(ligue['id'], ligue['ev_min'])
         else:
             ev_lo = ligue['ev_min']
-        ev_lo = ev_lo + bump_rotation
-        ev_hi = FOOT_EV_MAX_AH
-        return ev_lo, ev_hi
+        return ev_lo + bump_rotation, FOOT_EV_MAX_AH
+    if market_key == 'totals' and FOOT_P1_TOTALS:
+        if FOOT_EV_MIN_TOTALS_TIER:
+            ev_lo = get_ev_min_spreads_ligue(ligue['id'], ligue['ev_min'])
+        else:
+            ev_lo = ligue['ev_min']
+        return ev_lo + bump_rotation, FOOT_EV_MAX_TOTALS
     return ligue['ev_min'] + bump_rotation, ligue['ev_max']
+
+
+def _marche_autorise(market_key: str, ligue_id: int) -> bool:
+    """Kill-switch marchés + gels ligue×marché (bilan live)."""
+    if market_key not in FOOT_MARCHES_ACTIFS:
+        return False
+    if market_key == "spreads" and ligue_id in FOOT_AH_LIGUES_EXCLUES:
+        return False
+    if market_key == "totals" and ligue_id in FOOT_TOTALS_LIGUES_EXCLUES:
+        return False
+    return True
 
 
 async def obtenir_meteo(session, team_home_id, kickoff_dt=None):
@@ -2151,6 +2204,92 @@ async def collecter_scores_historiques(session, ligue, saison):
 # ==========================================
 # 🧮 3. RÈGLEMENTS & STATS
 # ==========================================
+async def _regler_skips_foot(session):
+    """P&L fictif 1u des écartés, scores API-Football (même barème AH que le journal)."""
+    if not skips_actif("FOOT"):
+        return
+    import csv as _csv
+    if not os.path.isfile(FICHIER_SKIPS_FOOT):
+        return
+    with open(FICHIER_SKIPS_FOOT, encoding="utf-8", newline="") as f:
+        rows = [r for r in _csv.DictReader(f) if r.get("Statut") == "ECARTE"]
+    ids = []
+    now = datetime.now(timezone.utc)
+    for r in rows:
+        ko = r.get("Kickoff") or ""
+        try:
+            dt = datetime.fromisoformat(ko.replace("Z", "+00:00"))
+            if now < dt + timedelta(hours=2):
+                continue
+        except Exception:
+            continue
+        try:
+            ids.append(int(r.get("ID_Match")))
+        except (TypeError, ValueError):
+            continue
+    ids = list(dict.fromkeys(ids))
+    scores = {}
+    for i in range(0, len(ids), 20):
+        lot = ids[i:i + 20]
+        data = await fetch_async(session, f"{URL_FOOTBALL}/fixtures?ids={'-'.join(map(str, lot))}", HEADERS_FB)
+        if not data or not data.get("response"):
+            continue
+        for fx in data["response"]:
+            st = fx["fixture"]["status"]["short"]
+            fid = fx["fixture"]["id"]
+            if st in ("CANC", "ABD", "AWD", "WO"):
+                scores[fid] = ("VOID", None, None, None, None)
+            elif st in ("FT", "AET", "PEN"):
+                gh, ga = fx["goals"]["home"], fx["goals"]["away"]
+                if gh is None or ga is None:
+                    continue
+                scores[fid] = (
+                    "OK", ga, gh,
+                    fx["teams"]["home"]["name"], fx["teams"]["away"]["name"],
+                )
+
+    def _settle(row):
+        try:
+            fid = int(row.get("ID_Match"))
+        except (TypeError, ValueError):
+            return None
+        info = scores.get(fid)
+        if not info:
+            return None
+        if info[0] == "VOID":
+            return {"statut": "VOID_FICTIF", "resultat": "VOID", "pl": "0.00"}
+        _ok, ga, gh, nom_home, nom_away = info
+        marche = row.get("Marche") or ""
+        sel = row.get("Selection") or ""
+        try:
+            h_val = float(row.get("Handicap"))
+            cote = float(row.get("Cote_Ref"))
+        except (TypeError, ValueError):
+            return None
+        if marche == "totals":
+            total = gh + ga
+            diff = (total - h_val) if str(sel).lower() == "over" else (h_val - total)
+        else:
+            is_h = sel == (row.get("Domicile") or "") or sel == nom_home
+            diff = (gh + h_val - ga) if is_h else (ga + h_val - gh)
+        if diff > 0.25 + _EPS_AH:
+            mult, stat, res = cote - 1, "GAGNE_FICTIF", "WON"
+        elif abs(diff - 0.25) < _EPS_AH:
+            mult, stat, res = (cote - 1) / 2, "HALF_GAGNE_FICTIF", "HALF-WON"
+        elif abs(diff) < _EPS_AH:
+            mult, stat, res = 0, "PUSH_FICTIF", "VOID"
+        elif abs(diff + 0.25) < _EPS_AH:
+            mult, stat, res = -0.5, "HALF_PERDU_FICTIF", "HALF-LOST"
+        else:
+            mult, stat, res = -1.0, "PERDU_FICTIF", "LOST"
+        return {
+            "statut": stat, "resultat": res, "pl": f"{round(mult, 2):.2f}",
+            "score_ext": ga, "score_dom": gh,
+        }
+
+    regler_skips(FICHIER_SKIPS_FOOT, _settle)
+
+
 async def verifier_resultats_matchs(session):
     async with db_lock:
         async with db_conn.execute(
@@ -3213,6 +3352,34 @@ async def _marches_pending_sur_match(db_conn, id_match):
     return bloques
 
 
+def _pari_skip_foot(market_key, nom, h):
+    return f"{market_key}|{nom}|{float(h):g}"
+
+
+def _skip_foot(id_m, m, ligue, market_key, nom, h, cote, ev_final, raison, home, away, detail=""):
+    if not skips_actif("FOOT"):
+        return
+    edge = None if ev_final is None else float(ev_final) * 100.0
+    enregistrer_skip(
+        FICHIER_SKIPS_FOOT,
+        sport="FOOT",
+        id_match=str(id_m),
+        pari=_pari_skip_foot(market_key, nom, h),
+        raison=raison,
+        cote_ref=cote,
+        edge_pct=edge,
+        kickoff=(m.get("fixture") or {}).get("date") or "",
+        exterieur=away,
+        domicile=home,
+        ligue=ligue.get("nom") or "",
+        marche=market_key,
+        handicap=h,
+        selection=nom,
+        detail=detail,
+        edge_min_pct=skips_edge_min_pct("FOOT"),
+    )
+
+
 async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_attack_map, mot_map, luck_map, m_dom_l, m_ext_l, cotes_data):
     n_d, n_e = m['teams']['home']['name'], m['teams']['away']['name']
     id_d, id_e, id_m = m['teams']['home']['id'], m['teams']['away']['id'], m['fixture']['id']
@@ -3342,6 +3509,8 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
     for market in pinnacle['markets']:
         market_key_prelim = market['key']
         if market_key_prelim not in ('spreads', 'totals'):
+            continue
+        if not _marche_autorise(market_key_prelim, ligue['id']):
             continue
         for out in market.get('outcomes', []):
             try:
@@ -3485,6 +3654,8 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
         market_key = market['key']
         if market_key not in ('spreads', 'totals'):
             continue
+        if not _marche_autorise(market_key, ligue['id']):
+            continue
         if market_key in marches_bloques:
             continue
         if market_key == 'spreads' and skip_ah_fatigue:
@@ -3555,6 +3726,10 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
                             f"Δ={delta:.1%} > {FOOT_AH_MAX_DESACCORD:.0%} "
                             f"(modèle {p_pour_ev:.1%} vs Pin {p_pin:.1%})"
                         )
+                        _skip_foot(
+                            id_m, m, ligue, "spreads", nom, h, cote, None,
+                            "DESACCORD", home_team_odds, away_team_odds,
+                        )
                         continue
                 if FOOT_AH_SHRINK_ACTIF and cote_novig is not None and p_pour_ev is not None:
                     p_shrunk = shrink_proba_vers_marche(p_pour_ev, cote_novig, FOOT_AH_SHRINK_W)
@@ -3591,6 +3766,10 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
                 ok_steam, raison_steam = _filtre_steam_ah_ok(steam, ev_final, ev_lo)
                 if not ok_steam:
                     log_info(f"🚫 Steam AH skip {n_d}-{n_e} {pari_display} : {raison_steam}")
+                    _skip_foot(
+                        id_m, m, ligue, market_key, nom, h, cote, ev_final,
+                        "STEAM", home_team_odds, away_team_odds, detail=raison_steam,
+                    )
                     continue
                 if steam.get("avec_nous") and abs(steam.get("move_pct", 0)) >= FOOT_STEAM_WARN_PCT:
                     log_info(
@@ -3609,6 +3788,16 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
                         'market_key': market_key, 'market_label': market_label,
                         'pari_display': pari_display,
                     })
+                else:
+                    _skip_foot(
+                        id_m, m, ligue, market_key, nom, h, cote, ev_final,
+                        "KELLY", home_team_odds, away_team_odds,
+                    )
+            else:
+                _skip_foot(
+                    id_m, m, ligue, market_key, nom, h, cote, ev_final,
+                    "EV_HORS_BANDE", home_team_odds, away_team_odds,
+                )
 
     if not candidats:
         return
@@ -3622,6 +3811,18 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
     badge = "✅ *XI CONFIRMÉ*" if lineup_ok else "⏳ *Compo Probable*"
     rotation_note = f"\n⚠️ {alerte_lineup_text}" if alerte_lineup_text else ""
     paris_pris = 0
+
+    pris_keys = {
+        _pari_skip_foot(c["market_key"], c["nom"], c["h"])
+        for c in par_marche.values()
+    }
+    for c in candidats:
+        key = _pari_skip_foot(c["market_key"], c["nom"], c["h"])
+        if key not in pris_keys:
+            _skip_foot(
+                id_m, m, ligue, c["market_key"], c["nom"], c["h"], c["cote"], c["ev_final"],
+                "SELECTION", home_team_odds, away_team_odds,
+            )
 
     for best in par_marche.values():
         if best['market_key'] in marches_bloques:
@@ -3670,6 +3871,10 @@ async def analyser_un_match(session, m, ligue, saison_correcte, sos_map, sos_att
                 log_info(f"Skip {best['market_key']} {n_d}-{n_e}: doublon DB ignoré")
                 continue
             marches_bloques.add(best['market_key'])
+            skips_marquer_pris(
+                FICHIER_SKIPS_FOOT, "FOOT", str(id_m),
+                _pari_skip_foot(best["market_key"], best["nom"], best["h"]),
+            )
 
         msg = (f"🎯 *SIGNAL [{ligue['nom']}] {best['market_label']}*\n"
                f"🏟️ {n_d} - {n_e}\n{badge} | {hko_label}{rotation_note}\n"
@@ -4130,7 +4335,11 @@ async def traiter_une_ligue(session, ligue) -> int:
     if not stats:
         return 0
 
-    url_cotes = f"https://api.the-odds-api.com/v4/sports/{ligue['key']}/odds/?apiKey={API_ODDS_KEY}&regions=eu&markets=spreads,totals"
+    mkts_odds = ",".join(sorted(FOOT_MARCHES_ACTIFS)) or "spreads,totals"
+    url_cotes = (
+        f"https://api.the-odds-api.com/v4/sports/{ligue['key']}/odds/"
+        f"?apiKey={API_ODDS_KEY}&regions=eu&markets={mkts_odds}"
+    )
     cotes = await fetch_async(session, url_cotes)
     date_deb = datetime.now().strftime('%Y-%m-%d')
     date_fin = (datetime.now() + timedelta(days=7)).strftime('%Y-%m-%d')
@@ -4154,8 +4363,54 @@ async def traiter_une_ligue(session, ligue) -> int:
                     log_info(f"⚠️ Match ignoré suite à une erreur de donnée : {res}")
             if i + MATCH_BATCH < len(all_matchs):
                 await asyncio.sleep(2)  # Respiration entre lots
+        _maj_clv_skips_foot(ligue, cotes)
 
     return n_matchs
+
+
+def _maj_clv_skips_foot(ligue, cotes):
+    """Met à jour la close des écartés avec les cotes déjà téléchargées (0 requête extra)."""
+    if not skips_actif("FOOT") or not isinstance(cotes, list):
+        return
+
+    def _close(row):
+        if (row.get("Ligue") or "") != (ligue.get("nom") or ""):
+            return None
+        home, away = row.get("Domicile") or "", row.get("Exterieur") or ""
+        match_o = next(
+            (
+                c for c in cotes
+                if (process.extractOne(home, [c.get("home_team") or ""])[1]
+                    + process.extractOne(away, [c.get("away_team") or ""])[1]) / 2 > 85
+            ),
+            None,
+        )
+        if not match_o:
+            return None
+        pin = next((b for b in match_o.get("bookmakers") or [] if b.get("key") == "pinnacle"), None)
+        if not pin:
+            return None
+        marche = row.get("Marche") or ""
+        sel = row.get("Selection") or ""
+        try:
+            h = float(row.get("Handicap"))
+        except (TypeError, ValueError):
+            return None
+        for mkt in pin.get("markets") or []:
+            if mkt.get("key") != marche:
+                continue
+            for out in mkt.get("outcomes") or []:
+                if str(out.get("name")) != str(sel):
+                    continue
+                try:
+                    if abs(float(out.get("point", 0)) - h) > 0.01:
+                        continue
+                    return float(out.get("price"))
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    skips_actualiser_clv(FICHIER_SKIPS_FOOT, _close)
 
 
 def _ligne_clv_exacte(h_pari: float, h_api: float) -> bool:
@@ -4700,6 +4955,7 @@ async def lancer_scan_global_async() -> int:
     async with aiohttp.ClientSession() as session:
         await actualiser_kelly_adaptatif()        # 📐 Kelly dynamique selon drawdown
         await verifier_resultats_matchs(session)
+        await _regler_skips_foot(session)
         await tracker_clv_async(session)          # CLV proactif avant le scan des ligues
         await verifier_xi_audit_async(session)    # XI probable vs officiel avant KO
 
@@ -4712,6 +4968,7 @@ async def lancer_scan_global_async() -> int:
             await asyncio.sleep(10)  # Rate-limit entre les batches
 
         await exporter_historique_csv()
+        publier_skips(FICHIER_SKIPS_FOOT)
 
         if FOOT_CLV_DOUBLE_PASS:
             n_clv = await tracker_clv_async(session)
@@ -4783,6 +5040,16 @@ async def main_loop():
             f"📡 Alerte CLV moyenne : seuil {FOOT_CLV_ALERT_SEUIL:+.0%} "
             f"sur {FOOT_CLV_ALERT_FENETRE} paris (cooldown {FOOT_CLV_ALERT_COOLDOWN_H:.0f}h)"
         )
+    log_info(
+        f"🎯 Marchés actifs : {', '.join(sorted(FOOT_MARCHES_ACTIFS)) or 'aucun'}"
+    )
+    if FOOT_AH_LIGUES_EXCLUES:
+        log_info(
+            f"🚫 AH ligues gelées (ids) : {sorted(FOOT_AH_LIGUES_EXCLUES)} "
+            f"(MLS/Allsvenskan/Eliteserien/LaLiga2 par défaut)"
+        )
+    if FOOT_TOTALS_LIGUES_EXCLUES:
+        log_info(f"🚫 Totals ligues gelées (ids) : {sorted(FOOT_TOTALS_LIGUES_EXCLUES)}")
     if FOOT_P1_AH:
         tier_txt = "tier Top7/Mid6/Niche5" if FOOT_EV_MIN_AH_TIER else "EV min ligue"
         cap_txt = (
@@ -4792,6 +5059,12 @@ async def main_loop():
         log_info(
             f"🎚️ P1 AH live : EV max {FOOT_EV_MAX_AH:.0%}, {tier_txt}, {cap_txt} "
             f"(parité backtest --p1-ah)"
+        )
+    if FOOT_P1_TOTALS:
+        tier_t = "tier Top7/Mid6/Niche5" if FOOT_EV_MIN_TOTALS_TIER else "EV min ligue"
+        log_info(
+            f"🎚️ P1 totals live : EV max {FOOT_EV_MAX_TOTALS:.0%}, {tier_t} "
+            f"(resserre volume automne)"
         )
     if FOOT_API_ALERT:
         log_info(

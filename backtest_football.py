@@ -135,6 +135,27 @@ FOOT_AH_SHRINK_W = float(os.environ.get("FOOT_AH_SHRINK_W", "0.70"))
 # Skip AH si |p_modèle − p_Pin no-vig| > seuil (parité live) — 0 = off
 FOOT_AH_MAX_DESACCORD = float(os.environ.get("FOOT_AH_MAX_DESACCORD", "0.08"))
 
+# Parité live : marchés actifs + gels ligue + P1 totals
+FOOT_MARCHES_ACTIFS = {
+    m.strip().lower()
+    for m in os.environ.get("FOOT_MARCHES_ACTIFS", "spreads,totals").split(",")
+    if m.strip()
+} & {"spreads", "totals"}
+FOOT_AH_LIGUES_EXCLUES = {
+    int(x.strip())
+    for x in os.environ.get("FOOT_AH_LIGUES_EXCLUES", "").split(",")
+    if x.strip().isdigit()
+}
+FOOT_TOTALS_LIGUES_EXCLUES = {
+    int(x.strip())
+    for x in os.environ.get("FOOT_TOTALS_LIGUES_EXCLUES", "").split(",")
+    if x.strip().isdigit()
+}
+FOOT_P1_TOTALS = _env_bool_bt("FOOT_P1_TOTALS", True)
+FOOT_EV_MAX_TOTALS = float(os.environ.get("FOOT_EV_MAX_TOTALS", "0.09"))
+FOOT_EV_MIN_TOTALS_TIER = _env_bool_bt("FOOT_EV_MIN_TOTALS_TIER", True)
+P1_TOTALS_EV_MAX = FOOT_EV_MAX_TOTALS
+
 
 def _headers_football():
     return {"x-apisports-key": API_FOOTBALL_KEY, "v": "3"}
@@ -1740,12 +1761,25 @@ async def _lambdas_pour_match(conn, ligue, saison, date_utc, h_id, a_id,
 
 
 def _ev_min_pour_marche(market, ligue_id, ev_min_l, ev_min_by_market=None,
-                        ev_min_spreads_tier=False):
+                        ev_min_spreads_tier=False, ev_min_totals_tier=False):
     if ev_min_by_market and market in ev_min_by_market:
         return ev_min_by_market[market]
     if market == 'spreads' and ev_min_spreads_tier and ligue_id is not None:
         return get_ev_min_spreads_ligue(ligue_id, ev_min_l)
+    if market == 'totals' and ev_min_totals_tier and ligue_id is not None:
+        return get_ev_min_spreads_ligue(ligue_id, ev_min_l)
     return ev_min_l
+
+
+def _marche_autorise_bt(market: str, ligue_id: int | None) -> bool:
+    if market not in FOOT_MARCHES_ACTIFS:
+        return False
+    lid = int(ligue_id) if ligue_id is not None else None
+    if market == "spreads" and lid is not None and lid in FOOT_AH_LIGUES_EXCLUES:
+        return False
+    if market == "totals" and lid is not None and lid in FOOT_TOTALS_LIGUES_EXCLUES:
+        return False
+    return True
 
 
 def _parse_dt_bt(raw) -> datetime | None:
@@ -1827,8 +1861,8 @@ def _match_fatigue_ah_bt(cal: dict, h_id, a_id, date_utc) -> bool:
 def _candidats_pour_match(mat, odds_h24, home_name_odds, ev_min_l, ev_max_l,
                           markets=('spreads', 'totals'), poids_dyn=None,
                           ev_max_by_market=None, ev_min_by_market=None,
-                          ev_min_spreads_tier=False, ligue_id=None,
-                          calibrateur=None):
+                          ev_min_spreads_tier=False, ev_min_totals_tier=False,
+                          ligue_id=None, calibrateur=None):
     """
     Candidats EV/Kelly pour un match — logique alignée simuler_paris() / bot live.
     Retourne [(ev_final, market, outcome, h_val, cote_h24, k, mise, side_flag), ...]
@@ -1847,6 +1881,8 @@ def _candidats_pour_match(mat, odds_h24, home_name_odds, ev_min_l, ev_max_l,
     candidats = []
     for market, outcome, h_val, cote_h24 in odds_h24:
         if market not in markets:
+            continue
+        if not _marche_autorise_bt(market, ligue_id):
             continue
         if cote_h24 < MIN_COTE:
             continue
@@ -1910,7 +1946,8 @@ def _candidats_pour_match(mat, odds_h24, home_name_odds, ev_min_l, ev_max_l,
 
         ev_cap = (ev_max_by_market or {}).get(market, ev_max_l)
         ev_floor = _ev_min_pour_marche(
-            market, ligue_id, ev_min_l, ev_min_by_market, ev_min_spreads_tier,
+            market, ligue_id, ev_min_l, ev_min_by_market,
+            ev_min_spreads_tier, ev_min_totals_tier,
         )
         if not (ev_floor <= ev_final <= ev_cap):
             continue
@@ -2276,8 +2313,8 @@ async def tune_hyperparams_walkforward(conn, ligues=None, metric='loglik', clv_w
 
 
 async def simuler_paris(conn, ligues=None, ev_max_by_market=None, ev_min_by_market=None,
-                        ev_min_spreads_tier=False, max_ah_ligue_saison=None,
-                        calibrer_ah=None):
+                        ev_min_spreads_tier=False, ev_min_totals_tier=False,
+                        max_ah_ligue_saison=None, calibrer_ah=None):
     print("\n" + "="*60)
     print("🔬  PHASE 2 — SIMULATION DU MODÈLE")
     print("="*60)
@@ -2306,6 +2343,14 @@ async def simuler_paris(conn, ligues=None, ev_max_by_market=None, ev_min_by_mark
     if ev_min_spreads_tier:
         tiers = ", ".join(f"{t}={v:.0%}" for t, v in sorted(EV_MIN_SPREADS_TIER.items()))
         print(f"  🎚️  EV min AH par tier : {tiers}")
+    if ev_min_totals_tier:
+        tiers = ", ".join(f"{t}={v:.0%}" for t, v in sorted(EV_MIN_SPREADS_TIER.items()))
+        print(f"  🎚️  EV min totals par tier : {tiers}")
+    print(f"  🎯 Marchés actifs : {', '.join(sorted(FOOT_MARCHES_ACTIFS)) or 'aucun'}")
+    if FOOT_AH_LIGUES_EXCLUES:
+        print(f"  🚫 AH ligues gelées (ids) : {sorted(FOOT_AH_LIGUES_EXCLUES)}")
+    if FOOT_TOTALS_LIGUES_EXCLUES:
+        print(f"  🚫 Totals ligues gelées (ids) : {sorted(FOOT_TOTALS_LIGUES_EXCLUES)}")
     if max_ah_ligue_saison:
         print(f"  🎚️  Cap volume AH : {max_ah_ligue_saison} signaux max / ligue / saison (meilleurs EV)")
     if calibrer_ah:
@@ -2451,6 +2496,7 @@ async def simuler_paris(conn, ligues=None, ev_max_by_market=None, ev_min_by_mark
                 ev_max_by_market=ev_max_by_market,
                 ev_min_by_market=ev_min_by_market,
                 ev_min_spreads_tier=ev_min_spreads_tier,
+                ev_min_totals_tier=ev_min_totals_tier,
                 ligue_id=ligue['id'],
                 calibrateur=calibrateur,
             )
@@ -2483,8 +2529,8 @@ async def simuler_paris(conn, ligues=None, ev_max_by_market=None, ev_min_by_mark
                     "SELECT cote FROM bt_odds_cloture WHERE fixture_id=? AND market=? AND outcome=? AND h_val=?",
                     (fid, market, outcome, h_val)
                 ) as cur:
-                    row = await cur.fetchone()
-                cote_cloture = row[0] if row else None
+                    row_c = await cur.fetchone()
+                cote_cloture = row_c[0] if row_c else None
 
                 # Résultat réel
                 if market == 'spreads':
@@ -3447,6 +3493,8 @@ async def main():
                         help='Cap signaux AH / ligue / saison (meilleurs EV). Backtest only.')
     parser.add_argument('--p1-ah', action='store_true',
                         help='Preset volume AH : ev-max-spreads 9%% + ev-min tier (sans cap ; parité live)')
+    parser.add_argument('--p1-totals', action='store_true',
+                        help='Preset volume totals : ev-max-totals 9%% + EV min tier (parité live FOOT_P1_TOTALS)')
     parser.add_argument('--calibrer-ah', type=str, default=None, choices=('platt', 'isotonic'),
                         help='Calibration walk-forward P(couverture) AH par ligue (backtest only)')
     parser.add_argument('--fit-calibration', type=str, default=None, choices=('platt', 'isotonic'),
@@ -3478,7 +3526,7 @@ async def main():
             saisons_override = parser_saisons_cli(args.saisons)
         except ValueError as e:
             print(f"\n❌ --saisons : {e}")
-            return
+        return
 
     ligues_filtrees = filtrer_ligues(args.ligue) if args.ligue else None
     if args.europe_only and ligues_filtrees is not None:
@@ -3495,6 +3543,8 @@ async def main():
 
     ev_min_by_market = {}
     ev_min_spreads_tier = args.ev_min_spreads_tier
+    # Parité live FOOT_P1_TOTALS : actif via --p1-totals ou env (défaut true)
+    ev_min_totals_tier = bool(args.p1_totals or FOOT_EV_MIN_TOTALS_TIER)
     max_ah_ligue_saison = args.max_ah_ligue_saison
 
     if args.p1_ah:
@@ -3503,6 +3553,12 @@ async def main():
         if args.ev_min_spreads is None and not args.ev_min_spreads_tier:
             ev_min_spreads_tier = True
         # Pas de cap auto : FIFO live ≠ top-EV ; utiliser --max-ah-ligue-saison N si besoin
+
+    if args.p1_totals or FOOT_P1_TOTALS:
+        if args.ev_max_totals is None:
+            ev_max_by_market['totals'] = P1_TOTALS_EV_MAX
+        if FOOT_EV_MIN_TOTALS_TIER or args.p1_totals:
+            ev_min_totals_tier = True
 
     if args.ev_min_spreads is not None:
         ev_min_by_market['spreads'] = args.ev_min_spreads
@@ -3558,6 +3614,7 @@ async def main():
                         conn_ro, ligues=ligues_filtrees, ev_max_by_market=ev_max_by_market,
                         ev_min_by_market=ev_min_by_market,
                         ev_min_spreads_tier=ev_min_spreads_tier,
+                        ev_min_totals_tier=ev_min_totals_tier,
                         max_ah_ligue_saison=max_ah_ligue_saison,
                         calibrer_ah=args.calibrer_ah,
                     )) >= 0
