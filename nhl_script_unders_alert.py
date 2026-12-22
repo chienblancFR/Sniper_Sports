@@ -13,7 +13,8 @@ Chaque run :
 Usage :
   python nhl_script_unders_alert.py              # ce soir + Telegram
   python nhl_script_unders_alert.py --dry-run    # pas de Telegram
-  python nhl_script_unders_alert.py --report     # rapport journalier Telegram (18h)
+  python nhl_script_unders_alert.py --report --slot 18   # rapport 18h
+  python nhl_script_unders_alert.py --report --slot 21   # même rapport + écarts 18h/21h
   python nhl_script_unders_alert.py --week       # fenêtre multi-jours
   python nhl_script_unders_alert.py --refresh-saison
 """
@@ -75,6 +76,8 @@ GSAX_MIN_GP = int(os.environ.get("NHL_SCRIPT_GSAX_MIN_GP", "8"))
 ROTOWIRE_GOALIES = os.environ.get("NHL_SCRIPT_ROTOWIRE_GOALIES", "true").strip().lower() in (
     "1", "true", "yes", "oui",
 )
+SNAPSHOTS = Path(os.environ.get("NHL_SCRIPT_REPORT_SNAPSHOTS", "nhl_script_report_snapshots.json"))
+COMPARE_MIN = int(os.environ.get("NHL_SCRIPT_COMPARE_MIN", "20"))
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 _RW_CACHE: dict[tuple[str, str], dict] | None = None
 EXCLUDE_TEAMS = {
@@ -1054,8 +1057,238 @@ def format_daily_report(upcoming: list[dict], results: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _send_report(msg: str, dry_run: bool) -> None:
-    key = f"report|{datetime.now().strftime('%Y-%m-%d')}"
+def _paris_day() -> str:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Europe/Paris")).date().isoformat()
+
+
+def load_snapshots() -> dict:
+    if not SNAPSHOTS.is_file():
+        return {"days": {}, "settled": []}
+    try:
+        data = json.loads(SNAPSHOTS.read_text(encoding="utf-8"))
+    except Exception as e:
+        _log(f"Snapshots illisibles : {e}")
+        return {"days": {}, "settled": []}
+    data.setdefault("days", {})
+    data.setdefault("settled", [])
+    return data
+
+
+def save_snapshots(data: dict) -> None:
+    SNAPSHOTS.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _line_key(row: dict) -> str:
+    return f"{row['game_id']}|{float(row['line']):g}"
+
+
+def record_snapshot(slot: str, results: list[dict]) -> dict:
+    data = load_snapshots()
+    day = _paris_day()
+    data["days"].setdefault(day, {})
+    data["days"][day][slot] = {
+        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "lines": [
+            {
+                "game_id": str(r["game_id"]),
+                "start_utc": r.get("start_utc"),
+                "away": r["away"],
+                "home": r["home"],
+                "line": float(r["line"]),
+                "cote_min": r.get("cote_min_gsax") or r.get("cote_min"),
+                "pinnacle": r.get("pinnacle"),
+                "playable": bool(r.get("playable")),
+                "goalies": r.get("goalies"),
+                "verdict": r.get("pinnacle_note"),
+            }
+            for r in results
+        ],
+    }
+    save_snapshots(data)
+    return data
+
+
+def _clv(prise: float | None, plus_tard: float | None) -> float | None:
+    """CLV = cote de 18h / cote plus tardive − 1. Positif = la cote a baissé."""
+    if not prise or not plus_tard:
+        return None
+    return float(prise) / float(plus_tard) - 1.0
+
+
+def diff_report(day_data: dict) -> list[str]:
+    before = {_line_key(x): x for x in (day_data.get("18") or {}).get("lines") or []}
+    after = {_line_key(x): x for x in (day_data.get("21") or {}).get("lines") or []}
+    if not before:
+        return ["Pas de rapport 18h enregistré : écarts indisponibles."]
+    lines = ["Écarts depuis 18h", ""]
+    changed = 0
+    for key in sorted(set(before) | set(after), key=lambda k: (
+        (after.get(k) or before.get(k) or {}).get("start_utc") or "",
+        k,
+    )):
+        a, b = before.get(key), after.get(key)
+        row = b or a
+        label = f"{row['away']}@{row['home']} U{row['line']:g}"
+        bits = []
+        if a and b:
+            if a.get("goalies") != b.get("goalies"):
+                bits.append(f"gardiens {a.get('goalies')} → {b.get('goalies')}")
+            if a.get("cote_min") and b.get("cote_min") and abs(float(a["cote_min"]) - float(b["cote_min"])) >= 0.001:
+                bits.append(f"min {float(a['cote_min']):.3f} → {float(b['cote_min']):.3f}")
+            pa, pb = a.get("pinnacle"), b.get("pinnacle")
+            if pa and pb and abs(float(pa) - float(pb)) >= 0.001:
+                clv = _clv(pa, pb)
+                bits.append(f"Pinnacle {float(pa):.3f} → {float(pb):.3f} (CLV {clv:+.1%})")
+            elif bool(pa) != bool(pb):
+                bits.append(f"Pinnacle {_cote_txt(pa)} → {_cote_txt(pb)}")
+            if bool(a.get("playable")) != bool(b.get("playable")):
+                bits.append(
+                    "devenue jouable" if b.get("playable") else "n'est plus jouable"
+                )
+        elif a and not b:
+            bits.append("signal disparu")
+        elif b and not a:
+            bits.append("nouveau signal")
+        if bits:
+            changed += 1
+            lines.append(f"{label} : " + " ; ".join(bits))
+    if not changed:
+        lines.append("Aucun écart de cote, gardien ou verdict depuis 18h.")
+    playable_18 = [x for x in before.values() if x.get("playable")]
+    clvs = []
+    for a in playable_18:
+        b = after.get(_line_key(a))
+        clv = _clv(a.get("pinnacle"), (b or {}).get("pinnacle"))
+        if clv is not None:
+            clvs.append(clv)
+    lines.append("")
+    if clvs:
+        lines.append(
+            f"CLV provisoire des lignes jouables à 18h : {sum(clvs)/len(clvs):+.1%} "
+            f"sur {len(clvs)} ligne(s), prix 21h pris comme repère avant le match."
+        )
+    else:
+        lines.append("CLV provisoire indisponible : prix Pinnacle manquant à 18h ou 21h.")
+    return lines
+
+
+def settle_playable_lines(data: dict, finished: list[dict]) -> list[str]:
+    """Clôt les lignes jouables de 18h dès que le score final est connu."""
+    done = {row["key"] for row in data.get("settled") or []}
+    by_id = {str(g["game_id"]): g for g in finished if g.get("total") is not None}
+    fresh = []
+    for day, slots in sorted((data.get("days") or {}).items()):
+        late = {_line_key(x): x for x in (slots.get("21") or {}).get("lines") or []}
+        for row in (slots.get("18") or {}).get("lines") or []:
+            if not row.get("playable"):
+                continue
+            key = f"{day}|{_line_key(row)}"
+            if key in done:
+                continue
+            game = by_id.get(str(row["game_id"]))
+            if not game:
+                continue
+            total = int(game["total"])
+            win = total < float(row["line"])
+            close = (late.get(_line_key(row)) or {}).get("pinnacle")
+            item = {
+                "key": key,
+                "day": day,
+                "game_id": row["game_id"],
+                "away": row["away"],
+                "home": row["home"],
+                "line": row["line"],
+                "pinnacle_18": row.get("pinnacle"),
+                "pinnacle_21": close,
+                "total": total,
+                "win": win,
+                "clv": _clv(row.get("pinnacle"), close),
+                "playable_21": bool((late.get(_line_key(row)) or {}).get("playable")),
+            }
+            data["settled"].append(item)
+            fresh.append(item)
+    if fresh:
+        save_snapshots(data)
+    lines = ["Résultats des lignes jouables à 18h", ""]
+    pending = 0
+    shown = 0
+    settled_keys = {row["key"] for row in data.get("settled") or []}
+    for day, slots in sorted((data.get("days") or {}).items()):
+        for row in (slots.get("18") or {}).get("lines") or []:
+            if not row.get("playable"):
+                continue
+            key = f"{day}|{_line_key(row)}"
+            hit = next((s for s in data["settled"] if s["key"] == key), None)
+            if not hit:
+                pending += 1
+                continue
+            if day <= _paris_day():
+                shown += 1
+                clv = hit.get("clv")
+                clv_txt = f"{clv:+.1%}" if clv is not None else "n/a"
+                lines.append(
+                    f"{day} {hit['away']}@{hit['home']} U{hit['line']:g} : "
+                    f"{'gagné' if hit['win'] else 'perdu'} (total {hit['total']}) · CLV {clv_txt}"
+                )
+    if not shown:
+        lines.append("Aucun résultat nouveau.")
+    if pending:
+        lines.append(f"{pending} ligne(s) encore sans score final.")
+    return lines
+
+
+def compare_when_ready(data: dict) -> list[str]:
+    settled = data.get("settled") or []
+    lines = ["", "Comparaison cumulée"]
+    if len(settled) < COMPARE_MIN:
+        lines.append(
+            f"{len(settled)}/{COMPARE_MIN} lignes réglées. "
+            "La comparaison 18h / 21h s'affichera à partir de ce seuil."
+        )
+        return lines
+    wins = sum(1 for s in settled if s.get("win"))
+    clvs = [s["clv"] for s in settled if s.get("clv") is not None]
+    kept = [s for s in settled if s.get("playable_21")]
+    dropped = [s for s in settled if not s.get("playable_21")]
+
+    def rate(rows: list[dict]) -> str:
+        if not rows:
+            return "n/a"
+        return f"{sum(1 for s in rows if s.get('win'))/len(rows):.0%} ({len(rows)})"
+
+    lines.append(f"Lignes jouables à 18h : {wins}/{len(settled)} gagnées ({wins/len(settled):.0%}).")
+    if clvs:
+        lines.append(f"CLV moyen 18h → 21h : {sum(clvs)/len(clvs):+.1%} sur {len(clvs)} ligne(s).")
+    lines.append(f"Encore jouables à 21h : {rate(kept)}.")
+    lines.append(f"Plus jouables à 21h : {rate(dropped)}.")
+    return lines
+
+
+def build_report_message(
+    slot: str,
+    upcoming: list[dict],
+    results: list[dict],
+    finished: list[dict],
+) -> str:
+    data = record_snapshot(slot, results)
+    settle_playable_lines(data, finished)
+    data = load_snapshots()
+    parts = [format_daily_report(upcoming, results)]
+    if slot == "21":
+        parts.extend(["", *diff_report((data.get("days") or {}).get(_paris_day()) or {})])
+    parts.extend(["", *settle_playable_lines(data, finished)])
+    parts.extend(compare_when_ready(data))
+    parts[0] = parts[0].replace(
+        "Script Unders — lignes jouables",
+        f"Script Unders — rapport {slot}h",
+        1,
+    )
+    return "\n".join(parts)
+
+
+def _send_report(msg: str, dry_run: bool, slot: str) -> None:
+    key = f"report|{_paris_day()}|{slot}"
     if deja_alerte(key):
         _log(f"Rapport déjà envoyé : {key}")
         return
@@ -1076,6 +1309,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Alertes unders NHL Script Betting")
     parser.add_argument("--dry-run", action="store_true", help="Pas de Telegram")
     parser.add_argument("--report", action="store_true", help="Rapport journalier Telegram (un message)")
+    parser.add_argument("--slot", choices=["18", "21"], help="Créneau du rapport : 18 ou 21")
     parser.add_argument("--week", action="store_true", help="Fenêtre multi-jours (pas seulement ce soir)")
     parser.add_argument("--refresh-saison", action="store_true", help="Recharge large des scores")
     parser.add_argument("--jours", type=int, default=JOURS_AVANCE)
@@ -1107,7 +1341,8 @@ def main() -> int:
     if not results:
         _log("Aucun signal over×1 ce soir")
         if args.report:
-            _send_report(format_daily_report(upcoming, results), args.dry_run)
+            slot = args.slot or ("21" if datetime.now().hour >= 21 else "18")
+            _send_report(build_report_message(slot, upcoming, results, finished), args.dry_run, slot)
         return 0
 
     # console table
@@ -1176,7 +1411,8 @@ def main() -> int:
     )
 
     if args.report:
-        _send_report(format_daily_report(upcoming, results), args.dry_run)
+        slot = args.slot or ("21" if datetime.now().hour >= 21 else "18")
+        _send_report(build_report_message(slot, upcoming, results, finished), args.dry_run, slot)
         return 0
 
     if TELEGRAM_COTE_MIN:
