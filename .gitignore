@@ -11,14 +11,6 @@ ps_collection/exports/
 data/tennis/sackmann/
 data/tennis/state_cache.pkl
 journal_trading_tennis.csv
-journal_skips_*.csv
-
-# Foot CLV hunter (paper + dataset lourd)
-historique_clv.csv
-foot_clv_paper.db
-foot_clv_odds_history.json
-foot_clv/data/clv_samples.csv
-foot_clv/data/clv_samples.parquet
 
 ps_collection/watch.env
 
@@ -34,4 +26,3 @@ nhl_script_priors_seed.csv
 nhl_script_priors_paste_5.5.txt
 nhl_script_priors_paste_6.5.txt
 nhl_script_priors_paste_7.5.txt
-
