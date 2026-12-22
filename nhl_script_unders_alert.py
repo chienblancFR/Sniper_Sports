@@ -975,49 +975,82 @@ def format_telegram(rows_for_game: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _heure_paris(start_utc: str | None) -> str:
+    st = _parse_utc(start_utc)
+    if not st:
+        return "--:--"
+    from zoneinfo import ZoneInfo
+    return st.astimezone(ZoneInfo("Europe/Paris")).strftime("%H:%M")
+
+
+def _nom_court(name: str | None) -> str:
+    if not name:
+        return "?"
+    return name.strip().split()[-1]
+
+
+def _cote_txt(value: float | None) -> str:
+    return f"{value:.3f}" if value else "n/a"
+
+
 def format_daily_report(upcoming: list[dict], results: list[dict]) -> str:
-    """Un message : slate du jour, écarts Rotowire, lignes jouables."""
+    """Tableau du jour : lignes jouables d'abord, puis le reste du slate."""
     by_game: dict[str, list[dict]] = defaultdict(list)
     for r in results:
         by_game[r["game_id"]].append(r)
     day = datetime.now().strftime("%d/%m/%Y")
-    lines = [f"Rapport Script Unders {day} (18h Paris)", ""]
-    playable: list[str] = []
+    playable_rows: list[dict] = []
+    other_rows: list[dict] = []
+    notes: list[str] = []
     for g in sorted(upcoming, key=lambda x: x.get("start_utc") or ""):
-        label = f"{g['away']}@{g['home']}"
         rows = by_game.get(g["game_id"]) or []
         if not rows:
-            lines.append(f"{label} : pas de signal")
             continue
         r0 = rows[0]
-        lines.append(f"{label} signal {'+'.join(r0['signals'])} | {r0['goalies']}")
         if r0.get("rotowire_note"):
-            lines.append(f"  {r0['rotowire_note']}")
-            dfo_bits = [
-                f"U{r['line']} {r['dfo_cote_min_gsax']:.3f}"
-                for r in sorted(rows, key=lambda x: x["line"])
-                if r.get("dfo_cote_min_gsax")
-            ]
-            if dfo_bits:
-                lines.append("  DFO avant recalcul : " + ", ".join(dfo_bits))
+            notes.append(r0["rotowire_note"])
         if r0.get("gsax_skip"):
-            lines.append(f"  {r0['gsax_skip']}")
+            notes.append(f"{g['away']}@{g['home']} : {r0['gsax_skip']}")
         for r in sorted(rows, key=lambda x: x["line"]):
-            cg = r.get("cote_min_gsax") or r.get("cote_min")
-            cote = f"{cg:.3f}" if cg else "n/a"
-            pin = r.get("pinnacle")
-            pin_txt = f"{pin:.3f}" if pin is not None else "n/a"
-            verdict = r.get("pinnacle_note") or "n/a"
-            lines.append(f"  U{r['line']} min {cote} | Pinnacle {pin_txt} | {verdict}")
-            if r.get("playable"):
-                playable.append(f"{label} U{r['line']} (Pinnacle {pin_txt} ≥ {cote})")
-    lines.append("")
-    if playable:
-        lines.append("Paris jouables :")
-        lines.extend(f"- {item}" for item in playable)
+            (playable_rows if r.get("playable") else other_rows).append(r)
+
+    def table(rows: list[dict]) -> list[str]:
+        out = [
+            f"{'Heure':<5}  {'Match':<9}  {'Ligne':<5}  {'Min':>5}  {'Pinnacle':>8}  Gardiens",
+            f"{'-'*5}  {'-'*9}  {'-'*5}  {'-'*5}  {'-'*8}  {'-'*22}",
+        ]
+        for r in rows:
+            goalies = f"{_nom_court(r.get('goalie_away'))}/{_nom_court(r.get('goalie_home'))}"
+            out.append(
+                f"{_heure_paris(r.get('start_utc')):<5}  "
+                f"{r['away']+'@'+r['home']:<9}  "
+                f"{'U'+str(r['line']):<5}  "
+                f"{_cote_txt(r.get('cote_min_gsax') or r.get('cote_min')):>5}  "
+                f"{_cote_txt(r.get('pinnacle')):>8}  "
+                f"{goalies}"
+            )
+        return out
+
+    lines = [f"Script Unders — lignes jouables", f"{day} · heure de Paris", ""]
+    if playable_rows:
+        lines.append(f"{len(playable_rows)} ligne(s) jouable(s)")
+        lines.append("")
+        lines.extend(table(playable_rows))
     else:
-        lines.append("Aucun pari jouable ce soir.")
-    lines.append("Joue si Pinnacle ≥ côte min et GSAx des deux gardiens suffisant.")
+        lines.append("Aucune ligne jouable pour le moment.")
+    if other_rows:
+        lines.extend(["", "Signaux non jouables", ""])
+        lines.extend(table(other_rows))
+        for r in other_rows:
+            verdict = r.get("pinnacle_note") or ""
+            if verdict and verdict != "jouable":
+                lines.append(
+                    f"{r['away']}@{r['home']} U{r['line']} : {verdict}"
+                )
+    if notes:
+        lines.extend(["", "Notes"])
+        lines.extend(f"- {note}" for note in notes)
+    lines.extend(["", "Jouable si Pinnacle ≥ côte min et GSAx des deux gardiens suffisant."])
     return "\n".join(lines)
 
 
@@ -1026,8 +1059,9 @@ def _send_report(msg: str, dry_run: bool) -> None:
     if deja_alerte(key):
         _log(f"Rapport déjà envoyé : {key}")
         return
+    _log("Tableau du jour:\n" + msg)
     if dry_run:
-        _log("DRY-RUN rapport:\n" + msg)
+        _log("DRY-RUN rapport — Telegram non envoyé")
         return
     # Telegram limite ~4096 caractères
     chunk = msg
