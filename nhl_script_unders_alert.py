@@ -8,10 +8,12 @@ Chaque run :
   4) calcule côte_min = 1 / (P_match - edge_min)
   5) compare Pinnacle U5.5 / U6.5 / U7.5 à la côte min GSAx
   6) envoie Telegram (signaux over×1)
+  7) compare les gardiens Rotowire à Daily Faceoff et recalcule si besoin
 
 Usage :
   python nhl_script_unders_alert.py              # ce soir + Telegram
   python nhl_script_unders_alert.py --dry-run    # pas de Telegram
+  python nhl_script_unders_alert.py --report     # rapport journalier Telegram (18h)
   python nhl_script_unders_alert.py --week       # fenêtre multi-jours
   python nhl_script_unders_alert.py --refresh-saison
 """
@@ -70,7 +72,11 @@ PINNACLE = os.environ.get("NHL_SCRIPT_PINNACLE", "true").strip().lower() in (
     "1", "true", "yes", "oui",
 )
 GSAX_MIN_GP = int(os.environ.get("NHL_SCRIPT_GSAX_MIN_GP", "8"))
+ROTOWIRE_GOALIES = os.environ.get("NHL_SCRIPT_ROTOWIRE_GOALIES", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
+_RW_CACHE: dict[tuple[str, str], dict] | None = None
 EXCLUDE_TEAMS = {
     t.strip().upper()
     for t in os.environ.get("NHL_SCRIPT_EXCLUDE_TEAMS", "UTA").split(",")
@@ -527,8 +533,8 @@ def fetch_dfo_goalies(date_str: str) -> dict[tuple[str, str], dict]:
             out[(away, home)] = {
                 "g_away": ga,
                 "g_home": gh,
-                "status_away": g.get("awayNewsStrengthName") or "Unconfirmed",
-                "status_home": g.get("homeNewsStrengthName") or "Unconfirmed",
+                "status_away": g.get("awayNewsStrengthName") or "statut absent",
+                "status_home": g.get("homeNewsStrengthName") or "statut absent",
             }
         _log(f"DFO gardiens {date_str}: {len(out)} match(s)")
     except Exception as e:
@@ -560,6 +566,105 @@ def lookup_goalies(game: dict) -> tuple[str | None, str | None, str]:
         )
         return g_ext, g_dom, note
     return g_ext, g_dom, src or "indisponible"
+
+
+def _goalie_key(name: str | None) -> str:
+    if not name:
+        return ""
+    token = name.strip().lower().split()[-1]
+    return "".join(ch for ch in token if ch.isalnum())
+
+
+def goalies_differ(a_away: str | None, a_home: str | None, b_away: str | None, b_home: str | None) -> bool:
+    if not (b_away or b_home):
+        return False
+    return _goalie_key(a_away) != _goalie_key(b_away) or _goalie_key(a_home) != _goalie_key(b_home)
+
+
+def fetch_rotowire_goalies() -> dict[tuple[str, str], dict]:
+    """Rotowire NHL lineups → {(away, home): {g_away, g_home, status}}."""
+    global _RW_CACHE
+    if not ROTOWIRE_GOALIES:
+        return {}
+    if _RW_CACHE is not None:
+        return _RW_CACHE
+    out: dict[tuple[str, str], dict] = {}
+    try:
+        r = requests.get(
+            "https://www.rotowire.com/hockey/nhl-lineups.php",
+            headers=HEADERS,
+            timeout=25,
+        )
+        r.raise_for_status()
+        blocks = r.text.split('<div class="lineup is-nhl">')[1:]
+        re = __import__("re")
+        for block in blocks:
+            abbrs = re.findall(r'class="lineup__abbr">([A-Z]{2,3})</div>', block)
+            if len(abbrs) < 2:
+                continue
+            names = re.findall(
+                r'lineup__player-highlight-name">\s*<a[^>]*>([^<]+)</a>',
+                block,
+            )
+            statuses = re.findall(
+                r"lineup__player-highlight.*?(Expected|Confirmed|Likely|Probable|Unconfirmed)",
+                block,
+                flags=re.S,
+            )
+            if len(names) < 2:
+                continue
+            away, home = abbrs[0].upper(), abbrs[1].upper()
+            out[(away, home)] = {
+                "g_away": names[0].strip() or None,
+                "g_home": names[1].strip() or None,
+                "status_away": statuses[0] if statuses else "statut absent",
+                "status_home": statuses[1] if len(statuses) > 1 else "statut absent",
+            }
+        _log(f"Rotowire gardiens : {len(out)} match(s)")
+    except Exception as e:
+        _log(f"Rotowire gardiens : {e}")
+    _RW_CACHE = out
+    return out
+
+
+def lookup_rotowire(game: dict) -> dict | None:
+    return fetch_rotowire_goalies().get((game["away"], game["home"]))
+
+
+def apply_rotowire(row: dict, game: dict) -> None:
+    """Si Rotowire nomme d'autres gardiens, recalcule la côte min GSAx."""
+    hit = lookup_rotowire(game)
+    if not hit:
+        row["rotowire_note"] = ""
+        return
+    rw_away, rw_home = hit.get("g_away"), hit.get("g_home")
+    dfo_away = row.get("goalie_away")
+    dfo_home = row.get("goalie_home")
+    status = f"{hit.get('status_away')}/{hit.get('status_home')}"
+    row["rotowire"] = f"{rw_away or '?'} / {rw_home or '?'} ({status})"
+    if not goalies_differ(dfo_away, dfo_home, rw_away, rw_home):
+        row["rotowire_note"] = ""
+        return
+    delta, gnote = goalie_delta_p(game["home"], game["away"], row["line"], rw_home, rw_away)
+    p_adj = min(0.99, max(0.01, row["p_match"] + delta)) if delta else row["p_match"]
+    cmin = cote_min_requise(p_adj) if delta else row.get("cote_min")
+    row["dfo_goalies"] = row.get("goalies")
+    row["dfo_cote_min_gsax"] = row.get("cote_min_gsax")
+    row["goalie_away"] = rw_away
+    row["goalie_home"] = rw_home
+    row["goalies"] = f"{rw_away or '?'} / {rw_home or '?'}"
+    row["delta_gsax"] = delta
+    row["p_adj"] = p_adj
+    row["cote_min_gsax"] = cmin
+    row["gsax_skip"] = gsax_sample_note(rw_away, rw_home)
+    row["goalie_note"] = (
+        f"Rotowire ≠ Daily Faceoff ({row.get('dfo_goalies')}) | {gnote}"
+    ).strip(" |")
+    row["rotowire_note"] = (
+        f"Rotowire {rw_away}/{rw_home} ({status}) ≠ DFO {row.get('dfo_goalies')}"
+    )
+    cote_txt = f"{cmin:.3f}" if cmin else "n/a"
+    _log(f"  {game['away']}@{game['home']} U{row['line']} {row['rotowire_note']} → côte min {cote_txt}")
 
 
 def _parse_utc(value: str | None) -> datetime | None:
@@ -833,10 +938,13 @@ def evaluate(upcoming: list[dict], finished: list[dict], priors: dict) -> list[d
                     "cote_min_gsax": cmin_g,
                     "delta_gsax": delta,
                     "goalies": f"{g_away or '?'} / {g_home or '?'}",
+                    "goalie_away": g_away,
+                    "goalie_home": g_home,
                     "goalie_note": (gnote + (" | " + gnote2 if gnote2 else "")).strip(" |"),
                     "gsax_skip": gsax_sample_note(g_away, g_home),
                 }
             )
+            apply_rotowire(results[-1], g)
     return results
 
 
@@ -847,6 +955,8 @@ def format_telegram(rows_for_game: list[dict]) -> str:
         f"Signal: `{'+'.join(r0['signals'])}`",
         f"Gardiens: {r0['goalies']}",
     ]
+    if r0.get("rotowire_note"):
+        lines.append(r0["rotowire_note"])
     for r in sorted(rows_for_game, key=lambda x: x["line"]):
         c0 = f"{r['cote_min']:.3f}" if r["cote_min"] else "n/a"
         cg = f"{r['cote_min_gsax']:.3f}" if r.get("cote_min_gsax") else c0
@@ -865,9 +975,73 @@ def format_telegram(rows_for_game: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_daily_report(upcoming: list[dict], results: list[dict]) -> str:
+    """Un message : slate du jour, écarts Rotowire, lignes jouables."""
+    by_game: dict[str, list[dict]] = defaultdict(list)
+    for r in results:
+        by_game[r["game_id"]].append(r)
+    day = datetime.now().strftime("%d/%m/%Y")
+    lines = [f"Rapport Script Unders {day} (18h Paris)", ""]
+    playable: list[str] = []
+    for g in sorted(upcoming, key=lambda x: x.get("start_utc") or ""):
+        label = f"{g['away']}@{g['home']}"
+        rows = by_game.get(g["game_id"]) or []
+        if not rows:
+            lines.append(f"{label} : pas de signal")
+            continue
+        r0 = rows[0]
+        lines.append(f"{label} signal {'+'.join(r0['signals'])} | {r0['goalies']}")
+        if r0.get("rotowire_note"):
+            lines.append(f"  {r0['rotowire_note']}")
+            dfo_bits = [
+                f"U{r['line']} {r['dfo_cote_min_gsax']:.3f}"
+                for r in sorted(rows, key=lambda x: x["line"])
+                if r.get("dfo_cote_min_gsax")
+            ]
+            if dfo_bits:
+                lines.append("  DFO avant recalcul : " + ", ".join(dfo_bits))
+        if r0.get("gsax_skip"):
+            lines.append(f"  {r0['gsax_skip']}")
+        for r in sorted(rows, key=lambda x: x["line"]):
+            cg = r.get("cote_min_gsax") or r.get("cote_min")
+            cote = f"{cg:.3f}" if cg else "n/a"
+            pin = r.get("pinnacle")
+            pin_txt = f"{pin:.3f}" if pin is not None else "n/a"
+            verdict = r.get("pinnacle_note") or "n/a"
+            lines.append(f"  U{r['line']} min {cote} | Pinnacle {pin_txt} | {verdict}")
+            if r.get("playable"):
+                playable.append(f"{label} U{r['line']} (Pinnacle {pin_txt} ≥ {cote})")
+    lines.append("")
+    if playable:
+        lines.append("Paris jouables :")
+        lines.extend(f"- {item}" for item in playable)
+    else:
+        lines.append("Aucun pari jouable ce soir.")
+    lines.append("Joue si Pinnacle ≥ côte min et GSAx des deux gardiens suffisant.")
+    return "\n".join(lines)
+
+
+def _send_report(msg: str, dry_run: bool) -> None:
+    key = f"report|{datetime.now().strftime('%Y-%m-%d')}"
+    if deja_alerte(key):
+        _log(f"Rapport déjà envoyé : {key}")
+        return
+    if dry_run:
+        _log("DRY-RUN rapport:\n" + msg)
+        return
+    # Telegram limite ~4096 caractères
+    chunk = msg
+    while chunk:
+        envoyer_telegram(chunk[:3900])
+        chunk = chunk[3900:]
+    enregistrer_alerte(key)
+    _log(f"Telegram rapport envoyé : {key}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Alertes unders NHL Script Betting")
     parser.add_argument("--dry-run", action="store_true", help="Pas de Telegram")
+    parser.add_argument("--report", action="store_true", help="Rapport journalier Telegram (un message)")
     parser.add_argument("--week", action="store_true", help="Fenêtre multi-jours (pas seulement ce soir)")
     parser.add_argument("--refresh-saison", action="store_true", help="Recharge large des scores")
     parser.add_argument("--jours", type=int, default=JOURS_AVANCE)
@@ -898,9 +1072,8 @@ def main() -> int:
         attach_pinnacle(results)
     if not results:
         _log("Aucun signal over×1 ce soir")
-        if TELEGRAM_COTE_MIN and not args.dry_run:
-            # optional quiet — no spam when empty
-            pass
+        if args.report:
+            _send_report(format_daily_report(upcoming, results), args.dry_run)
         return 0
 
     # console table
@@ -928,6 +1101,7 @@ def main() -> int:
         _log(
             f"  gardiens {r0['goalies']} | {r0.get('goalie_note') or 'source ?'}"
             + (f" | {skip}" if skip else "")
+            + (f" | {r0['rotowire_note']}" if r0.get("rotowire_note") else "")
         )
         for r in sorted(rows, key=lambda x: x["line"]):
             cg = r.get("cote_min_gsax") or r.get("cote_min")
@@ -955,6 +1129,7 @@ def main() -> int:
                 "Goalies": r["goalies"],
                 "Note": (
                     (r.get("goalie_note") or "")
+                    + (f" | {r['rotowire_note']}" if r.get("rotowire_note") else "")
                     + (
                         f" | Pinnacle {r['pinnacle']:.3f} {r.get('pinnacle_note')}"
                         if r.get("pinnacle") is not None
@@ -965,6 +1140,10 @@ def main() -> int:
             for r in results
         ]
     )
+
+    if args.report:
+        _send_report(format_daily_report(upcoming, results), args.dry_run)
+        return 0
 
     if TELEGRAM_COTE_MIN:
         for gid, rows in by_game.items():
