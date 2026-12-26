@@ -17,7 +17,7 @@ Usage :
   python nhl_script_unders_alert.py --report --slot 21   # même rapport + écarts 18h/21h
   python nhl_script_unders_alert.py --watch             # toutes les 5 min, gardiens Confirmed
   python nhl_script_unders_alert.py --watch-once        # un seul passage de surveillance
-  python nhl_script_unders_alert.py --daemon            # PA : scan 17h30, rapports 18h/21h, watch 5 min
+  python nhl_script_unders_alert.py --daemon            # PA : surveillance 5 min dès 16h Paris
   python nhl_script_unders_alert.py --week       # fenêtre multi-jours
   python nhl_script_unders_alert.py --refresh-saison
 """
@@ -87,6 +87,8 @@ WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 _DFO_OK: dict[str, bool] = {}
 _ESPN_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
+_SD_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
+_SD_KEY_WARNED = False
 _RW_CACHE: dict[tuple[str, str], dict] | None = None
 EXCLUDE_TEAMS = {
     t.strip().upper()
@@ -634,12 +636,16 @@ def lookup_goalies(game: dict) -> tuple[str | None, str | None, str]:
             f"dfo {hit.get('status_away')}/{hit.get('status_home')}"
         )
         return g_ext, g_dom, note
-    if _DFO_OK.get(dfo_day) is False:
-        hit = fetch_espn_goalies(dfo_day).get((game["away"], game["home"]))
+    for source, table in (
+        ("espn", fetch_espn_goalies(dfo_day)),
+        ("rotowire", fetch_rotowire_goalies()),
+        ("sportsdata", fetch_sportsdata_goalies(dfo_day)),
+    ):
+        hit = table.get((game["away"], game["home"]))
         if hit and (hit.get("g_away") or hit.get("g_home")):
             g_ext = g_ext or hit.get("g_away")
             g_dom = g_dom or hit.get("g_home")
-            note = f"espn {hit.get('status_away')}/{hit.get('status_home')}"
+            note = f"{source} {hit.get('status_away')}/{hit.get('status_home')}"
             return g_ext, g_dom, note
     return g_ext, g_dom, src or "indisponible"
 
@@ -700,6 +706,36 @@ def fetch_rotowire_goalies() -> dict[tuple[str, str], dict]:
     except Exception as e:
         _log(f"Rotowire gardiens : {e}")
     _RW_CACHE = out
+    return out
+
+
+def fetch_sportsdata_goalies(date_str: str) -> dict[tuple[str, str], dict]:
+    """SportsData starting goalies. Inactif tant que NHL_SPORTSDATA_KEY est vide."""
+    global _SD_KEY_WARNED
+    if not date_str:
+        return {}
+    if date_str in _SD_CACHE:
+        return _SD_CACHE[date_str]
+    out: dict[tuple[str, str], dict] = {}
+    if not getattr(nhl, "NHL_SPORTSDATA_KEY", ""):
+        if not _SD_KEY_WARNED:
+            _log("SportsData gardiens : clé absente, source ignorée")
+            _SD_KEY_WARNED = True
+        _SD_CACHE[date_str] = out
+        return out
+    try:
+        raw = nhl.fetch_sportsdata_starting_goalies(date_str)
+        for key, hit in (raw or {}).items():
+            out[key] = {
+                "g_away": hit.get("g_away"),
+                "g_home": hit.get("g_home"),
+                "status_away": "Confirmed" if hit.get("confirmed_away") else "Expected",
+                "status_home": "Confirmed" if hit.get("confirmed_home") else "Expected",
+            }
+        _log(f"SportsData gardiens {date_str}: {len(out)} match(s)")
+    except Exception as e:
+        _log(f"SportsData gardiens {date_str}: {e}")
+    _SD_CACHE[date_str] = out
     return out
 
 
@@ -964,27 +1000,51 @@ def append_journal(rows: list[dict]) -> None:
             w.writerow({"Date": now, **r})
 
 
-def dfo_both_confirmed(game: dict) -> tuple[bool, str | None, str | None, str]:
-    """Vrai seulement si les deux gardiens sont Confirmed (DFO, sinon ESPN si DFO bloqué)."""
-    day = _dfo_date_from_start(game.get("start_utc"))
-    hit = fetch_dfo_goalies(day).get((game["away"], game["home"]))
-    source = "Daily Faceoff"
-    if not hit and _DFO_OK.get(day) is False:
-        hit = fetch_espn_goalies(day).get((game["away"], game["home"]))
-        source = "ESPN"
+def _hit_both_confirmed(hit: dict | None) -> bool:
     if not hit:
-        return False, None, None, f"{source} absent"
-    status_away = (hit.get("status_away") or "statut absent").strip()
-    status_home = (hit.get("status_home") or "statut absent").strip()
-    g_away, g_home = hit.get("g_away"), hit.get("g_home")
-    note = f"{source} {g_away or '?'} ({status_away}) / {g_home or '?'} ({status_home})"
-    ok = (
+        return False
+    status_away = (hit.get("status_away") or "").strip()
+    status_home = (hit.get("status_home") or "").strip()
+    return (
         status_away == "Confirmed"
         and status_home == "Confirmed"
-        and bool(g_away)
-        and bool(g_home)
+        and bool(hit.get("g_away"))
+        and bool(hit.get("g_home"))
     )
-    return ok, g_away, g_home, note
+
+
+def _hit_note(source: str, hit: dict | None) -> str:
+    if not hit:
+        return f"{source} absent"
+    status_away = (hit.get("status_away") or "statut absent").strip()
+    status_home = (hit.get("status_home") or "statut absent").strip()
+    return (
+        f"{source} {hit.get('g_away') or '?'} ({status_away}) / "
+        f"{hit.get('g_home') or '?'} ({status_home})"
+    )
+
+
+def dfo_both_confirmed(game: dict) -> tuple[bool, str | None, str | None, str]:
+    """Vrai si une source marque les deux gardiens Confirmed.
+
+    Ordre : Daily Faceoff, ESPN, Rotowire, SportsData.
+    Une source en panne n'empêche pas les suivantes.
+    """
+    day = _dfo_date_from_start(game.get("start_utc"))
+    pair = (game["away"], game["home"])
+    sources = (
+        ("Daily Faceoff", fetch_dfo_goalies(day).get(pair)),
+        ("ESPN", fetch_espn_goalies(day).get(pair)),
+        ("Rotowire", fetch_rotowire_goalies().get(pair)),
+        ("SportsData", fetch_sportsdata_goalies(day).get(pair)),
+    )
+    seen = None
+    for source, hit in sources:
+        if _hit_both_confirmed(hit):
+            return True, hit.get("g_away"), hit.get("g_home"), _hit_note(source, hit)
+        if hit and seen is None:
+            seen = _hit_note(source, hit)
+    return False, None, None, seen or "aucune source gardiens"
 
 
 def evaluate(
@@ -1426,6 +1486,8 @@ def _clear_goalie_caches() -> None:
     _DFO_CACHE.clear()
     _DFO_OK.clear()
     _ESPN_CACHE.clear()
+    _SD_CACHE.clear()
+    getattr(nhl, "_SPORTSDATA_GOALIES_CACHE", {}).clear()
     _RW_CACHE = None
 
 
@@ -1526,36 +1588,11 @@ def _run_self(args: list[str]) -> int:
 def daemon_loop(dry_run: bool) -> int:
     """Boucle PythonAnywhere : horaires Europe/Paris, indépendante de l'horloge UTC du serveur."""
     os.chdir(Path(__file__).resolve().parent)
-    extra = ["--dry-run"] if dry_run else []
     _log("Daemon Script Unders démarré (heure de Paris)")
     while True:
         started = datetime.now(timezone.utc)
         now = _paris_now()
-        day = now.date().isoformat()
-        state = _load_pa_state()
-        minutes = now.hour * 60 + now.minute
         try:
-            if minutes >= 17 * 60 + 30 and state.get("scan") != day:
-                code = _run_self(extra)
-                if code == 0:
-                    state["scan"] = day
-                    _save_pa_state(state)
-                else:
-                    _log(f"Scan du soir en échec (code {code})")
-            if minutes >= 18 * 60 and state.get("report18") != day:
-                code = _run_self(["--report", "--slot", "18", *extra])
-                if code == 0:
-                    state["report18"] = day
-                    _save_pa_state(state)
-                else:
-                    _log(f"Rapport 18h en échec (code {code})")
-            if minutes >= 21 * 60 and state.get("report21") != day:
-                code = _run_self(["--report", "--slot", "21", *extra])
-                if code == 0:
-                    state["report21"] = day
-                    _save_pa_state(state)
-                else:
-                    _log(f"Rapport 21h en échec (code {code})")
             if now.hour >= 16:
                 watch_once(dry_run)
         except Exception as e:
