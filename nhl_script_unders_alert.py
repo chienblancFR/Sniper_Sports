@@ -17,6 +17,7 @@ Usage :
   python nhl_script_unders_alert.py --report --slot 21   # même rapport + écarts 18h/21h
   python nhl_script_unders_alert.py --watch             # toutes les 5 min, gardiens Confirmed
   python nhl_script_unders_alert.py --watch-once        # un seul passage de surveillance
+  python nhl_script_unders_alert.py --daemon            # PA : scan 17h30, rapports 18h/21h, watch 5 min
   python nhl_script_unders_alert.py --week       # fenêtre multi-jours
   python nhl_script_unders_alert.py --refresh-saison
 """
@@ -84,6 +85,8 @@ COMPARE_MIN = int(os.environ.get("NHL_SCRIPT_COMPARE_MIN", "20"))
 WATCH_MINUTES = float(os.environ.get("NHL_SCRIPT_WATCH_MINUTES", "5"))
 WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock"))
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
+_DFO_OK: dict[str, bool] = {}
+_ESPN_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 _RW_CACHE: dict[tuple[str, str], dict] | None = None
 EXCLUDE_TEAMS = {
     t.strip().upper()
@@ -104,7 +107,7 @@ FINAUX = {"FINAL", "OFF", "OFFICIAL"}
 
 
 def _log(msg: str) -> None:
-    print(f"[script-unders] {msg}")
+    print(f"[script-unders] {msg}", flush=True)
 
 
 def season_from_date(d: date) -> int:
@@ -528,6 +531,7 @@ def fetch_dfo_goalies(date_str: str) -> dict[tuple[str, str], dict]:
         )
         if not m:
             _log(f"DFO {date_str}: __NEXT_DATA__ absent")
+            _DFO_OK[date_str] = False
             _DFO_CACHE[date_str] = out
             return out
         games = json.loads(m.group(1)).get("props", {}).get("pageProps", {}).get("data") or []
@@ -545,9 +549,66 @@ def fetch_dfo_goalies(date_str: str) -> dict[tuple[str, str], dict]:
                 "status_home": g.get("homeNewsStrengthName") or "statut absent",
             }
         _log(f"DFO gardiens {date_str}: {len(out)} match(s)")
+        _DFO_OK[date_str] = True
     except Exception as e:
         _log(f"DFO gardiens {date_str}: {e}")
+        _DFO_OK[date_str] = False
     _DFO_CACHE[date_str] = out
+    return out
+
+
+def fetch_espn_goalies(date_str: str) -> dict[tuple[str, str], dict]:
+    """ESPN scoreboard → gardiens et statut Confirmed. Repli si Daily Faceoff est bloqué."""
+    if not date_str:
+        return {}
+    if date_str in _ESPN_CACHE:
+        return _ESPN_CACHE[date_str]
+    out: dict[tuple[str, str], dict] = {}
+    dates_param = date_str.replace("-", "")
+    url = (
+        "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard"
+        f"?dates={dates_param}"
+    )
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=20)
+        r.raise_for_status()
+        for ev in r.json().get("events") or []:
+            comp = (ev.get("competitions") or [{}])[0]
+            away = home = None
+            g_away = g_home = None
+            status_away = status_home = "statut absent"
+            for c in comp.get("competitors") or []:
+                ab = nhl._espn_abbrev_to_nhl((c.get("team") or {}).get("abbreviation"))
+                probs = c.get("probables") or []
+                starter = next(
+                    (p for p in probs if (p.get("name") or "") == "probableStartingGoalie"),
+                    probs[0] if probs else None,
+                )
+                name = None
+                status = "statut absent"
+                if starter:
+                    ath = starter.get("athlete") or {}
+                    name = (ath.get("displayName") or ath.get("fullName") or "").strip() or None
+                    st = starter.get("status") or {}
+                    status = (st.get("name") or st.get("type") or "statut absent").strip()
+                    if status.lower() == "confirmed":
+                        status = "Confirmed"
+                side = (c.get("homeAway") or "").lower()
+                if side == "away":
+                    away, g_away, status_away = ab, name, status
+                elif side == "home":
+                    home, g_home, status_home = ab, name, status
+            if away and home:
+                out[(away, home)] = {
+                    "g_away": g_away,
+                    "g_home": g_home,
+                    "status_away": status_away,
+                    "status_home": status_home,
+                }
+        _log(f"ESPN gardiens {date_str}: {len(out)} match(s)")
+    except Exception as e:
+        _log(f"ESPN gardiens {date_str}: {e}")
+    _ESPN_CACHE[date_str] = out
     return out
 
 
@@ -573,6 +634,13 @@ def lookup_goalies(game: dict) -> tuple[str | None, str | None, str]:
             f"dfo {hit.get('status_away')}/{hit.get('status_home')}"
         )
         return g_ext, g_dom, note
+    if _DFO_OK.get(dfo_day) is False:
+        hit = fetch_espn_goalies(dfo_day).get((game["away"], game["home"]))
+        if hit and (hit.get("g_away") or hit.get("g_home")):
+            g_ext = g_ext or hit.get("g_away")
+            g_dom = g_dom or hit.get("g_home")
+            note = f"espn {hit.get('status_away')}/{hit.get('status_home')}"
+            return g_ext, g_dom, note
     return g_ext, g_dom, src or "indisponible"
 
 
@@ -897,16 +965,19 @@ def append_journal(rows: list[dict]) -> None:
 
 
 def dfo_both_confirmed(game: dict) -> tuple[bool, str | None, str | None, str]:
-    """Vrai seulement si Daily Faceoff marque les deux gardiens Confirmed."""
-    hit = fetch_dfo_goalies(_dfo_date_from_start(game.get("start_utc"))).get(
-        (game["away"], game["home"])
-    )
+    """Vrai seulement si les deux gardiens sont Confirmed (DFO, sinon ESPN si DFO bloqué)."""
+    day = _dfo_date_from_start(game.get("start_utc"))
+    hit = fetch_dfo_goalies(day).get((game["away"], game["home"]))
+    source = "Daily Faceoff"
+    if not hit and _DFO_OK.get(day) is False:
+        hit = fetch_espn_goalies(day).get((game["away"], game["home"]))
+        source = "ESPN"
     if not hit:
-        return False, None, None, "Daily Faceoff absent"
+        return False, None, None, f"{source} absent"
     status_away = (hit.get("status_away") or "statut absent").strip()
     status_home = (hit.get("status_home") or "statut absent").strip()
     g_away, g_home = hit.get("g_away"), hit.get("g_home")
-    note = f"{g_away or '?'} ({status_away}) / {g_home or '?'} ({status_home})"
+    note = f"{source} {g_away or '?'} ({status_away}) / {g_home or '?'} ({status_home})"
     ok = (
         status_away == "Confirmed"
         and status_home == "Confirmed"
@@ -932,7 +1003,7 @@ def evaluate(
             if not ok:
                 _log(f"  attente Confirmed {g['away']}@{g['home']} : {gnote}")
                 continue
-            gnote = f"dfo Confirmed/Confirmed | {gnote}"
+            gnote = f"Confirmed/Confirmed | {gnote}"
         else:
             if g["game_id"] not in goalie_cache:
                 goalie_cache[g["game_id"]] = lookup_goalies(g)
@@ -1353,6 +1424,8 @@ def _send_report(msg: str, dry_run: bool, slot: str) -> None:
 def _clear_goalie_caches() -> None:
     global _RW_CACHE
     _DFO_CACHE.clear()
+    _DFO_OK.clear()
+    _ESPN_CACHE.clear()
     _RW_CACHE = None
 
 
@@ -1420,6 +1493,79 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+PA_STATE = Path(os.environ.get("NHL_SCRIPT_PA_STATE", "nhl_script_pa_state.json"))
+
+
+def _paris_now():
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Europe/Paris"))
+
+
+def _load_pa_state() -> dict:
+    if not PA_STATE.is_file():
+        return {}
+    try:
+        data = json.loads(PA_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_pa_state(state: dict) -> None:
+    PA_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _run_self(args: list[str]) -> int:
+    import subprocess
+    cmd = [sys.executable, str(Path(__file__).resolve()), *args]
+    _log("Daemon lance : " + " ".join(args) if args else "Daemon lance : scan du soir")
+    proc = subprocess.run(cmd, cwd=str(Path(__file__).resolve().parent))
+    return int(proc.returncode)
+
+
+def daemon_loop(dry_run: bool) -> int:
+    """Boucle PythonAnywhere : horaires Europe/Paris, indépendante de l'horloge UTC du serveur."""
+    os.chdir(Path(__file__).resolve().parent)
+    extra = ["--dry-run"] if dry_run else []
+    _log("Daemon Script Unders démarré (heure de Paris)")
+    while True:
+        started = datetime.now(timezone.utc)
+        now = _paris_now()
+        day = now.date().isoformat()
+        state = _load_pa_state()
+        minutes = now.hour * 60 + now.minute
+        try:
+            if minutes >= 17 * 60 + 30 and state.get("scan") != day:
+                code = _run_self(extra)
+                if code == 0:
+                    state["scan"] = day
+                    _save_pa_state(state)
+                else:
+                    _log(f"Scan du soir en échec (code {code})")
+            if minutes >= 18 * 60 and state.get("report18") != day:
+                code = _run_self(["--report", "--slot", "18", *extra])
+                if code == 0:
+                    state["report18"] = day
+                    _save_pa_state(state)
+                else:
+                    _log(f"Rapport 18h en échec (code {code})")
+            if minutes >= 21 * 60 and state.get("report21") != day:
+                code = _run_self(["--report", "--slot", "21", *extra])
+                if code == 0:
+                    state["report21"] = day
+                    _save_pa_state(state)
+                else:
+                    _log(f"Rapport 21h en échec (code {code})")
+            if now.hour >= 16:
+                watch_once(dry_run)
+        except Exception as e:
+            _log(f"Daemon erreur : {e}")
+        elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+        wait = max(5.0, WATCH_MINUTES * 60 - elapsed)
+        _log(f"Prochain passage daemon dans {wait:.0f}s")
+        time.sleep(wait)
+
+
 def watch_loop(dry_run: bool) -> int:
     if WATCH_LOCK.is_file():
         try:
@@ -1455,6 +1601,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Pas de Telegram")
     parser.add_argument("--watch", action="store_true", help="Boucle toutes les 5 min jusqu'au slate")
     parser.add_argument("--watch-once", action="store_true", help="Un passage de surveillance")
+    parser.add_argument("--daemon", action="store_true", help="Boucle PA : scan, rapports et surveillance")
     parser.add_argument("--report", action="store_true", help="Rapport journalier Telegram (un message)")
     parser.add_argument("--slot", choices=["18", "21"], help="Créneau du rapport : 18 ou 21")
     parser.add_argument("--week", action="store_true", help="Fenêtre multi-jours (pas seulement ce soir)")
@@ -1462,6 +1609,8 @@ def main() -> int:
     parser.add_argument("--jours", type=int, default=JOURS_AVANCE)
     args = parser.parse_args()
 
+    if args.daemon:
+        return daemon_loop(args.dry_run)
     if args.watch:
         return watch_loop(args.dry_run)
     if args.watch_once:
