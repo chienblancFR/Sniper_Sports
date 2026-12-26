@@ -420,9 +420,19 @@ def fetch_upcoming(jours: int, tonight_only: bool) -> list[dict]:
     return tonight
 
 
+_GSAX_LOOKUP: dict[str, dict] | None = None
+
+
 def _gsax_lookup() -> dict[str, dict]:
+    global _GSAX_LOOKUP
+    if _GSAX_LOOKUP is not None:
+        return _GSAX_LOOKUP
     try:
-        return {g["name"].lower(): g for g in nhl.get_goalie_stats()}
+        rows = nhl.get_goalie_stats()
+        _GSAX_LOOKUP = {g["name"].lower(): g for g in rows}
+        if not _GSAX_LOOKUP:
+            _log("GSAx indisponible : aucun gardien MoneyPuck")
+        return _GSAX_LOOKUP
     except Exception as e:
         _log(f"GSAx indisponible : {e}")
         return {}
@@ -1482,13 +1492,14 @@ def _send_report(msg: str, dry_run: bool, slot: str) -> None:
 
 
 def _clear_goalie_caches() -> None:
-    global _RW_CACHE
+    global _RW_CACHE, _GSAX_LOOKUP
     _DFO_CACHE.clear()
     _DFO_OK.clear()
     _ESPN_CACHE.clear()
     _SD_CACHE.clear()
     getattr(nhl, "_SPORTSDATA_GOALIES_CACHE", {}).clear()
     _RW_CACHE = None
+    _GSAX_LOOKUP = None
 
 
 def _slate_still_open(upcoming: list[dict]) -> bool:

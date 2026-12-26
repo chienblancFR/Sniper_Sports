@@ -26,6 +26,9 @@ foot_clv/data/clv_samples.parquet
 
 ps_collection/watch.env
 
+# Cache seasonSummary MoneyPuck (repli si HTTP 429)
+data/moneypuck/seasonSummary/
+
 # nhl_script_unders_alert.py runtime
 journal_script_unders_nhl.csv
 memoire_script_unders_nhl.txt

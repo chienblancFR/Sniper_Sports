@@ -218,6 +218,9 @@ GOALIE_PIT_CACHE_FILE = "nhl_goalie_pit_moneypuck_cache.json"
 NHL_PIT_GBG_TEAMS_CSV = os.environ.get("NHL_PIT_GBG_TEAMS_CSV", "").strip()
 NHL_PIT_GBG_GOALIES_CSV = os.environ.get("NHL_PIT_GBG_GOALIES_CSV", "").strip()
 NHL_MONEYPUCK_DATA_DIR = os.environ.get("NHL_MONEYPUCK_DATA_DIR", "").strip()
+# Relire MoneyPuck au plus toutes les 30 min ; en cas de 429/DNS, garder le dernier CSV valide.
+NHL_MONEYPUCK_CACHE_TTL = int(os.environ.get("NHL_MONEYPUCK_CACHE_TTL", "1800"))
+NHL_MONEYPUCK_CACHE_MAX_AGE = int(os.environ.get("NHL_MONEYPUCK_CACHE_MAX_AGE", "259200"))  # 3 jours
 NHL_PIT_GBG_AUTO_DISCOVER = _env_bool("NHL_PIT_GBG_AUTO_DISCOVER", True)
 # Construit all_goalies.csv depuis les zips shots MoneyPuck (peter-tanner) si absent
 NHL_PIT_GBG_GOALIES_FROM_SHOTS = _env_bool("NHL_PIT_GBG_GOALIES_FROM_SHOTS", True)
@@ -806,37 +809,114 @@ def _moneypuck_summary_start_years(season_fin):
     return (s - 1, s - 2)
 
 
+def _moneypuck_cache_root():
+    if NHL_MONEYPUCK_DATA_DIR:
+        return NHL_MONEYPUCK_DATA_DIR
+    return os.path.join(_PROJECT_ROOT, "data", "moneypuck")
+
+
+def _moneypuck_cache_path(start, kind):
+    return os.path.join(
+        _moneypuck_cache_root(),
+        "seasonSummary",
+        str(start),
+        "regular",
+        f"{kind}.csv",
+    )
+
+
+def _moneypuck_csv_ok(kind, texte):
+    head = (texte or "").lstrip()[:40].lower()
+    if str(kind).startswith("teams"):
+        return head.startswith("team,")
+    return head.startswith("playerid,")
+
+
+def _moneypuck_cache_age(path):
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except OSError:
+        return None
+
+
+def _lire_moneypuck_cache(start, kind, max_age):
+    path = _moneypuck_cache_path(start, kind)
+    texte = _lire_csv_fichier_local(path)
+    if not texte or not _moneypuck_csv_ok(kind, texte):
+        return None, None
+    age = _moneypuck_cache_age(path)
+    if age is None or (max_age is not None and age > max_age):
+        return None, age
+    return texte, age
+
+
+def _ecrire_moneypuck_cache(start, kind, texte):
+    path = _moneypuck_cache_path(start, kind)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(texte)
+        os.replace(tmp, path)
+    except Exception as e:
+        log_nhl(f"⚠️ Cache MoneyPuck {kind} {start} : {e}", level="warning")
+
+
+def _telecharger_moneypuck_csv(kind, start):
+    url = (
+        f"https://moneypuck.com/moneypuck/playerData/seasonSummary/"
+        f"{start}/regular/{kind}.csv"
+    )
+    headers = {"User-Agent": "Mozilla/5.0"}
+    last_err = None
+    for attempt in range(3):
+        try:
+            response = requests.get(url, headers=headers, timeout=20)
+            if response.status_code == 200 and _moneypuck_csv_ok(kind, response.text):
+                return response.text, None
+            last_err = f"HTTP {response.status_code}"
+            if response.status_code != 429:
+                break
+        except Exception as e:
+            last_err = str(e)
+        if attempt < 2:
+            time.sleep(2 + attempt * 3)
+    return None, last_err
+
+
 def _fetch_moneypuck_csv(kind, season):
     """Télécharge un CSV MoneyPuck seasonSummary (saison N, puis N-1 si échec).
 
     `season` = année de fin (convention bot). Retourne (texte, saison_fin_utilisee).
+    Un CSV récent est relu depuis le cache. Si MoneyPuck répond 429 ou est
+    injoignable, le dernier CSV valide est conservé au lieu de renvoyer GSAx=0.
     """
     start_years = _moneypuck_summary_start_years(season)
     if NHL_MONEYPUCK_DATA_DIR:
         for start in start_years:
-            path = os.path.join(
-                NHL_MONEYPUCK_DATA_DIR,
-                "seasonSummary",
-                str(start),
-                "regular",
-                f"{kind}.csv",
-            )
-            texte = _lire_csv_fichier_local(path)
+            texte, _age = _lire_moneypuck_cache(start, kind, None)
             if texte:
                 return texte, start + 1
-    headers = {"User-Agent": "Mozilla/5.0"}
+    ttl = max(0, NHL_MONEYPUCK_CACHE_TTL)
+    max_age = max(ttl, NHL_MONEYPUCK_CACHE_MAX_AGE)
     for start in start_years:
-        url = (
-            f"https://moneypuck.com/moneypuck/playerData/seasonSummary/"
-            f"{start}/regular/{kind}.csv"
-        )
-        try:
-            response = requests.get(url, headers=headers, timeout=15)
-            if response.status_code == 200 and response.text.strip():
-                return response.text, start + 1
-            print(f"⚠️ MoneyPuck {kind} saison {start} (fin {start + 1}) : HTTP {response.status_code}")
-        except Exception as e:
-            print(f"⚠️ MoneyPuck {kind} saison {start} (fin {start + 1}) : {e}")
+        cached, age = _lire_moneypuck_cache(start, kind, max_age)
+        if cached and age is not None and age <= ttl:
+            return cached, start + 1
+        texte, err = _telecharger_moneypuck_csv(kind, start)
+        if texte:
+            _ecrire_moneypuck_cache(start, kind, texte)
+            return texte, start + 1
+        if err:
+            print(f"⚠️ MoneyPuck {kind} saison {start} (fin {start + 1}) : {err}")
+        if cached:
+            heures = (age or 0) / 3600.0
+            log_nhl(
+                f"ℹ️ MoneyPuck {kind} saison {start} : cache local "
+                f"({heures:.1f} h) après échec téléchargement",
+                level="warning",
+            )
+            return cached, start + 1
     return None, None
 
 
