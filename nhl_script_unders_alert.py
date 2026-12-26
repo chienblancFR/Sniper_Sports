@@ -858,16 +858,24 @@ def enregistrer_alerte(key: str) -> None:
 
 def envoyer_telegram(msg: str) -> None:
     token = os.environ.get("TELEGRAM_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+    # Canal dédié Script Unders. Pas de repli vers TELEGRAM_CHAT_ID, pour ne pas mélanger les méthodes.
+    chat = os.environ.get("NHL_SCRIPT_TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
-        _log("Telegram absent — message non envoyé")
+        _log("Telegram Script Unders absent — message non envoyé")
         return
     try:
-        requests.post(
+        resp = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat, "text": msg, "parse_mode": "Markdown"},
             timeout=10,
         )
+        body = {}
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        if not body.get("ok"):
+            _log("Telegram Script Unders : envoi refusé")
     except Exception as e:
         _log(f"Telegram erreur : {e}")
 
