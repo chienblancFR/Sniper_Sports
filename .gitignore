@@ -18,6 +18,7 @@ ps_collection/watch.env
 journal_script_unders_nhl.csv
 memoire_script_unders_nhl.txt
 nhl_script_report_snapshots.json
+nhl_script_watch.lock
 nhl_script_season_cache.json
 nhl_script_priors_live.json
 nhl_script_priors_live.csv

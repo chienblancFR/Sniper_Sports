@@ -15,6 +15,8 @@ Usage :
   python nhl_script_unders_alert.py --dry-run    # pas de Telegram
   python nhl_script_unders_alert.py --report --slot 18   # rapport 18h
   python nhl_script_unders_alert.py --report --slot 21   # même rapport + écarts 18h/21h
+  python nhl_script_unders_alert.py --watch             # toutes les 5 min, gardiens Confirmed
+  python nhl_script_unders_alert.py --watch-once        # un seul passage de surveillance
   python nhl_script_unders_alert.py --week       # fenêtre multi-jours
   python nhl_script_unders_alert.py --refresh-saison
 """
@@ -26,6 +28,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -78,6 +81,8 @@ ROTOWIRE_GOALIES = os.environ.get("NHL_SCRIPT_ROTOWIRE_GOALIES", "true").strip()
 )
 SNAPSHOTS = Path(os.environ.get("NHL_SCRIPT_REPORT_SNAPSHOTS", "nhl_script_report_snapshots.json"))
 COMPARE_MIN = int(os.environ.get("NHL_SCRIPT_COMPARE_MIN", "20"))
+WATCH_MINUTES = float(os.environ.get("NHL_SCRIPT_WATCH_MINUTES", "5"))
+WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock"))
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 _RW_CACHE: dict[tuple[str, str], dict] | None = None
 EXCLUDE_TEAMS = {
@@ -883,15 +888,47 @@ def append_journal(rows: list[dict]) -> None:
             w.writerow({"Date": now, **r})
 
 
-def evaluate(upcoming: list[dict], finished: list[dict], priors: dict) -> list[dict]:
+def dfo_both_confirmed(game: dict) -> tuple[bool, str | None, str | None, str]:
+    """Vrai seulement si Daily Faceoff marque les deux gardiens Confirmed."""
+    hit = fetch_dfo_goalies(_dfo_date_from_start(game.get("start_utc"))).get(
+        (game["away"], game["home"])
+    )
+    if not hit:
+        return False, None, None, "Daily Faceoff absent"
+    status_away = (hit.get("status_away") or "statut absent").strip()
+    status_home = (hit.get("status_home") or "statut absent").strip()
+    g_away, g_home = hit.get("g_away"), hit.get("g_home")
+    note = f"{g_away or '?'} ({status_away}) / {g_home or '?'} ({status_home})"
+    ok = (
+        status_away == "Confirmed"
+        and status_home == "Confirmed"
+        and bool(g_away)
+        and bool(g_home)
+    )
+    return ok, g_away, g_home, note
+
+
+def evaluate(
+    upcoming: list[dict],
+    finished: list[dict],
+    priors: dict,
+    require_confirmed: bool = False,
+) -> list[dict]:
     cur = season_from_date(datetime.now(timezone.utc).date())
     results: list[dict] = []
     goalie_cache: dict[str, tuple[str | None, str | None, str]] = {}
 
     for g in upcoming:
-        if g["game_id"] not in goalie_cache:
-            goalie_cache[g["game_id"]] = lookup_goalies(g)
-        g_away, g_home, gnote = goalie_cache[g["game_id"]]
+        if require_confirmed:
+            ok, g_away, g_home, gnote = dfo_both_confirmed(g)
+            if not ok:
+                _log(f"  attente Confirmed {g['away']}@{g['home']} : {gnote}")
+                continue
+            gnote = f"dfo Confirmed/Confirmed | {gnote}"
+        else:
+            if g["game_id"] not in goalie_cache:
+                goalie_cache[g["game_id"]] = lookup_goalies(g)
+            g_away, g_home, gnote = goalie_cache[g["game_id"]]
 
         for line in LINES:
             k = _k_for_line(line)
@@ -1305,15 +1342,123 @@ def _send_report(msg: str, dry_run: bool, slot: str) -> None:
     _log(f"Telegram rapport envoyé : {key}")
 
 
+def _clear_goalie_caches() -> None:
+    global _RW_CACHE
+    _DFO_CACHE.clear()
+    _RW_CACHE = None
+
+
+def _slate_still_open(upcoming: list[dict]) -> bool:
+    now = datetime.now(timezone.utc)
+    for g in upcoming:
+        st = _parse_utc(g.get("start_utc"))
+        if st and st > now:
+            return True
+    return False
+
+
+def watch_once(dry_run: bool) -> bool:
+    """Un passage : seulement les matchs dont les deux gardiens sont Confirmed."""
+    _clear_goalie_caches()
+    season = refresh_season_cache(full=False)
+    finished = merge_finished(load_db_games(), season)
+    live = load_priors_live()
+    if not live.get("priors"):
+        _log("Pas de priors live — surveillance arrêtée")
+        return False
+    update_priors_from_games(live, finished)
+    save_priors_live(live)
+    upcoming = fetch_upcoming(JOURS_AVANCE, tonight_only=True)
+    _log(f"Surveillance : {len(upcoming)} match(s) ce soir")
+    if not upcoming:
+        _log("Aucun match dans la fenêtre de ce soir")
+        return False
+    results = evaluate(upcoming, finished, live["priors"], require_confirmed=True)
+    if results:
+        attach_pinnacle(results)
+    playable = [r for r in results if r.get("playable")]
+    _log(f"Lignes jouables après Confirmed : {len(playable)}")
+    for r in playable:
+        key = f"watch|{_paris_day()}|{r['game_id']}|{float(r['line']):g}"
+        if deja_alerte(key):
+            _log(f"Déjà signalé : {key}")
+            continue
+        cote = r.get("cote_min_gsax") or r.get("cote_min")
+        pin = r.get("pinnacle")
+        msg = (
+            f"Script Unders — ligne jouable\n"
+            f"{r['away']}@{r['home']} U{r['line']:g}\n"
+            f"Côte min {cote:.3f} | Pinnacle {pin:.3f}\n"
+            f"Gardiens Confirmed : {r.get('goalies')}"
+        )
+        if r.get("rotowire_note"):
+            msg += "\n" + r["rotowire_note"]
+        if dry_run:
+            _log("DRY-RUN Telegram:\n" + msg)
+        else:
+            envoyer_telegram(msg)
+            enregistrer_alerte(key)
+            _log(f"Telegram envoyé : {key}")
+    return _slate_still_open(upcoming)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def watch_loop(dry_run: bool) -> int:
+    if WATCH_LOCK.is_file():
+        try:
+            old = int(WATCH_LOCK.read_text(encoding="utf-8").strip() or "0")
+        except Exception:
+            old = 0
+        if old and old != os.getpid() and _pid_alive(old):
+            _log(f"Surveillance déjà en cours (pid {old})")
+            return 0
+    WATCH_LOCK.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        while True:
+            started = datetime.now(timezone.utc)
+            still = watch_once(dry_run)
+            if not still:
+                _log("Fin de surveillance : plus de match à venir dans la fenêtre")
+                return 0
+            elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+            wait = max(5.0, WATCH_MINUTES * 60 - elapsed)
+            _log(f"Prochain passage dans {wait:.0f}s")
+            time.sleep(wait)
+    finally:
+        if WATCH_LOCK.is_file():
+            try:
+                if WATCH_LOCK.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    WATCH_LOCK.unlink()
+            except Exception:
+                pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Alertes unders NHL Script Betting")
     parser.add_argument("--dry-run", action="store_true", help="Pas de Telegram")
+    parser.add_argument("--watch", action="store_true", help="Boucle toutes les 5 min jusqu'au slate")
+    parser.add_argument("--watch-once", action="store_true", help="Un passage de surveillance")
     parser.add_argument("--report", action="store_true", help="Rapport journalier Telegram (un message)")
     parser.add_argument("--slot", choices=["18", "21"], help="Créneau du rapport : 18 ou 21")
     parser.add_argument("--week", action="store_true", help="Fenêtre multi-jours (pas seulement ce soir)")
     parser.add_argument("--refresh-saison", action="store_true", help="Recharge large des scores")
     parser.add_argument("--jours", type=int, default=JOURS_AVANCE)
     args = parser.parse_args()
+
+    if args.watch:
+        return watch_loop(args.dry_run)
+    if args.watch_once:
+        watch_once(args.dry_run)
+        return 0
 
     tonight_only = TONIGHT_ONLY and not args.week
     _log(f"Lignes={LINES} edge={EDGE_MIN:.0%} exclude={sorted(EXCLUDE_TEAMS)} tonight_only={tonight_only}")
