@@ -31,6 +31,8 @@ data/moneypuck/seasonSummary/
 
 # nhl_script_unders_alert.py runtime
 journal_script_unders_nhl.csv
+journal_script_unders_watch.csv
+nhl_script_watch_recap.json
 memoire_script_unders_nhl.txt
 nhl_script_report_snapshots.json
 nhl_script_watch.lock

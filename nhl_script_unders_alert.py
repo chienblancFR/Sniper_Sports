@@ -88,9 +88,29 @@ WATCH_FAST_BEFORE = int(os.environ.get("NHL_SCRIPT_WATCH_FAST_BEFORE", "45"))
 PREALERT = os.environ.get("NHL_SCRIPT_PREALERT", "true").strip().lower() in (
     "1", "true", "yes", "oui",
 )
+PREALERT_CANCEL = os.environ.get("NHL_SCRIPT_PREALERT_CANCEL", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
 PINNACLE_RETRIES = int(os.environ.get("NHL_SCRIPT_PINNACLE_RETRIES", "3"))
+PINNACLE_CACHE_MINUTES = float(os.environ.get("NHL_SCRIPT_PINNACLE_CACHE_MINUTES", "5"))
+MORNING_RECAP = os.environ.get("NHL_SCRIPT_MORNING_RECAP", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+MORNING_RECAP_HOUR = int(os.environ.get("NHL_SCRIPT_MORNING_RECAP_HOUR", "10"))
 WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock"))
+WATCH_JOURNAL = Path(os.environ.get("NHL_SCRIPT_WATCH_JOURNAL", "journal_script_unders_watch.csv"))
+WATCH_RECAP_STATE = Path(os.environ.get("NHL_SCRIPT_WATCH_RECAP_STATE", "nhl_script_watch_recap.json"))
 _NEXT_FAST_POLL = False
+_PIN_BOARD_CACHE: dict = {"at": 0.0, "board": []}
+_LAST_CONFIRMED_IDS: set[str] = set()
+_PIN_TEMP_NOTES = {
+    "Pinnacle indisponible",
+    "Pinnacle match introuvable",
+    "Pinnacle absent",
+    "Pinnacle ligne absente",
+    "Pinnacle désactivé",
+    "côte min indisponible",
+}
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 _DFO_OK: dict[str, bool] = {}
 _ESPN_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
@@ -875,8 +895,17 @@ def _pinnacle_get(url: str, params: dict, label: str):
     return None
 
 
-def fetch_pinnacle_board() -> list[dict]:
+def fetch_pinnacle_board(force: bool = True) -> list[dict]:
     """Une requête totals Pinnacle pour le slate NHL. Les alternates sont chargées ensuite."""
+    cache_age = time.time() - float(_PIN_BOARD_CACHE.get("at") or 0)
+    cache_limit = max(60.0, PINNACLE_CACHE_MINUTES * 60)
+    if (
+        not force
+        and _PIN_BOARD_CACHE.get("board")
+        and cache_age < cache_limit
+    ):
+        _log(f"Pinnacle : réutilisation du slate ({cache_age:.0f}s)")
+        return _PIN_BOARD_CACHE["board"]
     if not PINNACLE:
         _log("Pinnacle désactivé (NHL_SCRIPT_PINNACLE=false)")
         return []
@@ -914,6 +943,8 @@ def fetch_pinnacle_board() -> list[dict]:
     _log(f"Pinnacle slate : {len(board)} match(s)")
     if not board:
         _log("Pinnacle : aucun match renvoyé")
+    _PIN_BOARD_CACHE["at"] = time.time()
+    _PIN_BOARD_CACHE["board"] = board
     return board
 
 
@@ -962,9 +993,9 @@ def load_pinnacle_alternates(ev: dict) -> None:
     ev["alts_loaded"] = True
 
 
-def attach_pinnacle(results: list[dict]) -> None:
+def attach_pinnacle(results: list[dict], force: bool = True) -> None:
     """Ajoute cote Pinnacle et verdict jouable (book ≥ côte min GSAx)."""
-    board = fetch_pinnacle_board()
+    board = fetch_pinnacle_board(force=force)
     by_game: dict[str, list[dict]] = defaultdict(list)
     for row in results:
         by_game[row["game_id"]].append(row)
@@ -1007,7 +1038,7 @@ def deja_alerte(key: str) -> bool:
     if not os.path.isfile(MEMOIRE):
         return False
     with open(MEMOIRE, encoding="utf-8") as f:
-        return key in f.read()
+        return any(line.strip() == key for line in f)
 
 
 def enregistrer_alerte(key: str) -> None:
@@ -1015,13 +1046,13 @@ def enregistrer_alerte(key: str) -> None:
         f.write(key + "\n")
 
 
-def envoyer_telegram(msg: str) -> None:
+def envoyer_telegram(msg: str) -> bool:
     token = os.environ.get("TELEGRAM_TOKEN", "")
     # Canal dédié Script Unders. Pas de repli vers TELEGRAM_CHAT_ID, pour ne pas mélanger les méthodes.
     chat = os.environ.get("NHL_SCRIPT_TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
         _log("Telegram Script Unders absent — message non envoyé")
-        return
+        return False
     try:
         resp = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
@@ -1035,8 +1066,11 @@ def envoyer_telegram(msg: str) -> None:
             body = {}
         if not body.get("ok"):
             _log("Telegram Script Unders : envoi refusé")
+            return False
+        return True
     except Exception as e:
         _log(f"Telegram erreur : {e}")
+        return False
 
 
 def append_journal(rows: list[dict]) -> None:
@@ -1537,7 +1571,9 @@ def _send_report(msg: str, dry_run: bool, slot: str) -> None:
     # Telegram limite ~4096 caractères
     chunk = msg
     while chunk:
-        envoyer_telegram(chunk[:3900])
+        if not envoyer_telegram(chunk[:3900]):
+            _log(f"Telegram rapport non envoyé : {key}")
+            return
         chunk = chunk[3900:]
     enregistrer_alerte(key)
     _log(f"Telegram rapport envoyé : {key}")
@@ -1582,9 +1618,48 @@ def _watch_wait_seconds(elapsed: float) -> float:
     return max(5.0, minutes * 60 - elapsed)
 
 
+def _watch_key(kind: str, row: dict) -> str:
+    return f"{kind}|{_paris_slate_day()}|{row['game_id']}|{float(row['line']):g}"
+
+
+def _record_watch_alert(row: dict) -> None:
+    path = WATCH_JOURNAL
+    fields = [
+        "Slate", "Date", "ID_Match", "Start", "Home", "Away", "Line",
+        "Pinnacle", "Cote_Min", "Goalies",
+    ]
+    key = f"{_paris_slate_day()}|{row['game_id']}|{float(row['line']):g}"
+    existing = set()
+    if path.is_file():
+        with path.open(encoding="utf-8", newline="") as f:
+            for item in csv.DictReader(f):
+                existing.add(f"{item.get('Slate')}|{item.get('ID_Match')}|{item.get('Line')}")
+    if key in existing:
+        return
+    write_header = not path.is_file()
+    with path.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        if write_header:
+            writer.writeheader()
+        cote = row.get("cote_min_gsax") or row.get("cote_min")
+        writer.writerow(
+            {
+                "Slate": _paris_slate_day(),
+                "Date": _paris_now().strftime("%Y-%m-%d %H:%M"),
+                "ID_Match": row["game_id"],
+                "Start": row.get("start_utc") or "",
+                "Home": row["home"],
+                "Away": row["away"],
+                "Line": f"{float(row['line']):g}",
+                "Pinnacle": f"{float(row['pinnacle']):.3f}" if row.get("pinnacle") is not None else "",
+                "Cote_Min": f"{float(cote):.3f}" if cote else "",
+                "Goalies": row.get("goalies") or "",
+            }
+        )
+
+
 def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
-    kind = "prewatch" if prealert else "watch"
-    key = f"{kind}|{_paris_slate_day()}|{row['game_id']}|{float(row['line']):g}"
+    key = _watch_key("prewatch" if prealert else "watch", row)
     if deja_alerte(key):
         _log(f"Déjà signalé : {key}")
         return
@@ -1610,14 +1685,130 @@ def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
     if dry_run:
         _log("DRY-RUN Telegram:\n" + msg)
         return
-    envoyer_telegram(msg)
+    if not envoyer_telegram(msg):
+        _log(f"Telegram non envoyé, nouvel essai plus tard : {key}")
+        return
     enregistrer_alerte(key)
+    if not prealert:
+        _record_watch_alert(row)
     _log(f"Telegram envoyé : {key}")
+
+
+def _cancel_stale_prealerts(rows: list[dict], dry_run: bool) -> None:
+    if not PREALERT or not PREALERT_CANCEL:
+        return
+    for row in rows:
+        pre_key = _watch_key("prewatch", row)
+        cancel_key = _watch_key("precancel", row)
+        watch_key = _watch_key("watch", row)
+        if not deja_alerte(pre_key) or deja_alerte(cancel_key) or deja_alerte(watch_key):
+            continue
+        if row.get("playable"):
+            continue
+        note = row.get("pinnacle_note") or ""
+        if not note or note in _PIN_TEMP_NOTES:
+            _log(f"Pré-alerte conservée, cote encore incertaine : {pre_key} ({note or 'n/a'})")
+            continue
+        pin = row.get("pinnacle")
+        pin_txt = f"{pin:.3f}" if pin is not None else "n/a"
+        cote = row.get("cote_min_gsax") or row.get("cote_min")
+        cote_txt = f"{float(cote):.3f}" if cote else "n/a"
+        msg = (
+            f"Script Unders — pré-alerte annulée, ne plus jouer\n"
+            f"{row['away']}@{row['home']} U{row['line']:g}\n"
+            f"Côte min {cote_txt} | Pinnacle {pin_txt}\n"
+            f"{note}"
+        )
+        if dry_run:
+            _log("DRY-RUN Telegram:\n" + msg)
+            continue
+        if not envoyer_telegram(msg):
+            _log(f"Telegram non envoyé, nouvel essai plus tard : {cancel_key}")
+            continue
+        enregistrer_alerte(cancel_key)
+        _log(f"Telegram envoyé : {cancel_key}")
+
+
+def _load_watch_journal() -> list[dict]:
+    if not WATCH_JOURNAL.is_file():
+        return []
+    with WATCH_JOURNAL.open(encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _load_recap_state() -> dict:
+    if not WATCH_RECAP_STATE.is_file():
+        return {}
+    try:
+        data = json.loads(WATCH_RECAP_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def maybe_morning_recap(dry_run: bool) -> None:
+    """Le matin, règle les alertes jouables de la soirée et envoie le bilan une fois."""
+    if not MORNING_RECAP:
+        return
+    now = _paris_now()
+    if now.hour < 6 or now.hour >= 16:
+        return
+    slate = (now.date() - timedelta(days=1)).isoformat()
+    state = _load_recap_state()
+    if state.get("sent") == slate:
+        return
+    rows = [r for r in _load_watch_journal() if r.get("Slate") == slate]
+    if not rows:
+        _log(f"Bilan matin {slate} : aucune alerte jouable")
+        if dry_run:
+            return
+        state["sent"] = slate
+        WATCH_RECAP_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        return
+    season = refresh_season_cache(full=False)
+    finished = {str(g["game_id"]): g for g in merge_finished(load_db_games(), season) if g.get("total") is not None}
+    lines = [f"Script Unders — bilan du {slate}", ""]
+    wins = 0
+    settled = 0
+    pending = 0
+    for row in rows:
+        game = finished.get(str(row.get("ID_Match")))
+        label = f"{row.get('Away')}@{row.get('Home')} U{row.get('Line')}"
+        cote = row.get("Pinnacle") or "n/a"
+        if not game:
+            pending += 1
+            lines.append(f"{label} : pas encore terminé · cote {cote}")
+            continue
+        total = int(game["total"])
+        win = total < float(row["Line"])
+        settled += 1
+        wins += int(win)
+        lines.append(
+            f"{label} : {'gagné' if win else 'perdu'} (total {total}) · cote {cote}"
+        )
+    if pending and now.hour < 12:
+        _log(f"Bilan matin {slate} : {pending} match(s) encore en cours")
+        return
+    if settled:
+        lines.extend(["", f"{wins}/{settled} gagnée(s)."])
+    if pending:
+        lines.append(f"{pending} ligne(s) sans score final.")
+    msg = "\n".join(lines)
+    if dry_run:
+        _log("DRY-RUN Telegram:\n" + msg)
+        return
+    if not envoyer_telegram(msg):
+        _log(f"Bilan matin non envoyé : {slate}")
+        return
+    state["sent"] = slate
+    WATCH_RECAP_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    _log(f"Bilan matin envoyé : {slate}")
 
 
 def watch_once(dry_run: bool) -> bool:
     """Un passage : pré-alerte si la cote est bonne, alerte seulement si Confirmed."""
-    global _NEXT_FAST_POLL
+    global _NEXT_FAST_POLL, _LAST_CONFIRMED_IDS
+    fast_pass = _NEXT_FAST_POLL
     _NEXT_FAST_POLL = False
     _clear_goalie_caches()
     season = refresh_season_cache(full=False)
@@ -1633,20 +1824,25 @@ def watch_once(dry_run: bool) -> bool:
     if not upcoming:
         _log("Aucun match dans la fenêtre de ce soir")
         return False
+    confirmed_ids: set[str] = set()
+    pending_games = []
+    for game in upcoming:
+        ok, _ga, _gh, note = dfo_both_confirmed(game)
+        if ok:
+            confirmed_ids.add(str(game["game_id"]))
+        else:
+            pending_games.append(game)
+            if PREALERT:
+                _log(f"  pré-alerte possible {game['away']}@{game['home']} : {note}")
+    newly_confirmed = confirmed_ids - _LAST_CONFIRMED_IDS
+    force_pin = (not fast_pass) or bool(newly_confirmed)
     results = evaluate(upcoming, finished, live["priors"], require_confirmed=True)
     pending: list[dict] = []
-    if PREALERT:
-        pending_games = []
-        for game in upcoming:
-            ok, _ga, _gh, note = dfo_both_confirmed(game)
-            if not ok:
-                pending_games.append(game)
-                _log(f"  pré-alerte possible {game['away']}@{game['home']} : {note}")
-        if pending_games:
-            pending = evaluate(pending_games, finished, live["priors"], require_confirmed=False)
+    if PREALERT and pending_games:
+        pending = evaluate(pending_games, finished, live["priors"], require_confirmed=False)
     priced = results + pending
     if priced:
-        attach_pinnacle(priced)
+        attach_pinnacle(priced, force=force_pin)
     playable = [r for r in results if r.get("playable")]
     _log(f"Lignes jouables après Confirmed : {len(playable)}")
     for r in playable:
@@ -1657,7 +1853,9 @@ def watch_once(dry_run: bool) -> bool:
         _log(f"Pré-alertes cote bonne, gardiens non confirmés : {len(pre_rows)}")
         for r in pre_rows:
             _send_watch_alert(r, dry_run, prealert=True)
+        _cancel_stale_prealerts(priced, dry_run)
 
+    _LAST_CONFIRMED_IDS = confirmed_ids
     _NEXT_FAST_POLL = _needs_fast_poll(upcoming)
     if _NEXT_FAST_POLL:
         _log(
@@ -1717,6 +1915,8 @@ def daemon_loop(dry_run: bool) -> int:
         try:
             if _watch_window_open():
                 watch_once(dry_run)
+            else:
+                maybe_morning_recap(dry_run)
         except Exception as e:
             _log(f"Daemon erreur : {e}")
         elapsed = (datetime.now(timezone.utc) - started).total_seconds()
@@ -1886,9 +2086,11 @@ def main() -> int:
             if args.dry_run:
                 _log("DRY-RUN Telegram:\n" + msg)
             else:
-                envoyer_telegram(msg)
-                enregistrer_alerte(key)
-                _log(f"Telegram envoyé : {key}")
+                if envoyer_telegram(msg):
+                    enregistrer_alerte(key)
+                    _log(f"Telegram envoyé : {key}")
+                else:
+                    _log(f"Telegram non envoyé, nouvel essai plus tard : {key}")
 
     return 0
 
