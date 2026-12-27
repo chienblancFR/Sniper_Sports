@@ -174,9 +174,12 @@ def normaliser(df: pd.DataFrame, sport: str) -> pd.DataFrame:
         clv_pct = _num(_col(d, "CLV_Fermeture"))
         close = _num(_col(d, "Cote_Fermeture"))
         out["clv"] = (clv_pct / 100.0).where(close > 1)
-        out["clv_novig"] = np.nan
+        out["clv_novig"] = _num(_col(d, "CLV_Novig")) / 100.0
         out["edge"] = _num(_col(d, "Edge")) / 100.0
-        out["prob"] = np.nan
+        out["prob"] = _num(_col(d, "P_Modele"))
+        if "CLV_OK" in d.columns:
+            clv_ok = d["CLV_OK"].astype(str).str.upper().str.strip().eq("OUI")
+            out.loc[~clv_ok, "clv_novig"] = np.nan
     elif sport == "tennis":
         out["date"] = _col(d, "Date")
         out["segment"] = _col(d, "Surface").astype(str)

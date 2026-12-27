@@ -8,13 +8,19 @@ import streamlit as st
 
 from utils_mlb_dashboard import (
     afficher_alertes_chargement,
+    calculer_brier_score,
     calculer_max_drawdown,
+    calibration_par_probabilite_mlb,
     convertir_dates,
     creer_graphique_bankroll,
+    creer_graphique_calibration_prob_mlb,
     creer_graphique_clv_cumule,
     creer_graphique_pl_marche,
     filtre_temporel_sidebar,
+    masque_clv_ok,
     nettoyer_colonnes_numeriques,
+    preparer_calibration_mlb,
+    tableau_brier_par_segment,
     verifier_authentification,
 )
 
@@ -25,15 +31,35 @@ st.set_page_config(page_title="MLB Quant Dashboard", page_icon="⚾", layout="wi
 
 verifier_authentification()
 
-st.title("⚾ Centre de Commandement : Sniper MLB")
+try:
+    from config_env import load_project_env
+    load_project_env("mlb")
+except Exception:
+    pass
 
-URL_FG = "https://chienblanc.pythonanywhere.com/data/sniper_history_SEC2026.csv"
-URL_F5 = "https://chienblanc.pythonanywhere.com/data/sniper_history_f5_SEC2026.csv"
-FICHIER_FG = "sniper_history_SEC2026.csv"
-FICHIER_F5 = "sniper_history_f5_SEC2026.csv"
+MLB_SAISON_TAG = os.environ.get("MLB_SAISON_TAG", "SEC2027").strip() or "SEC2027"
+FICHIER_FG = os.environ.get("MLB_FICHIER_FG", f"sniper_history_{MLB_SAISON_TAG}.csv")
+FICHIER_F5 = os.environ.get("MLB_FICHIER_F5", f"sniper_history_f5_{MLB_SAISON_TAG}.csv")
+URL_FG = os.environ.get(
+    "MLB_URL_FG",
+    f"https://chienblanc.pythonanywhere.com/data/{FICHIER_FG}",
+)
+URL_F5 = os.environ.get(
+    "MLB_URL_F5",
+    f"https://chienblanc.pythonanywhere.com/data/{FICHIER_F5}",
+)
 PA_DATA_DIR = "/home/chienblanc/data"
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CAPITAL_INITIAL = float(os.environ.get("MLB_BANKROLL", "100"))
+MLB_DRY_RUN = str(os.environ.get("MLB_DRY_RUN", "true")).strip().lower() in (
+    "1", "true", "yes", "on", "oui",
+)
+
+st.title("⚾ Centre de Commandement : Sniper MLB")
+if MLB_DRY_RUN:
+    st.info(f"🧪 **Paper trading** `{MLB_SAISON_TAG}` — journal simulé, pas de mise réelle.")
+else:
+    st.warning(f"⚠️ Mode **LIVE** `{MLB_SAISON_TAG}`")
 
 COULEURS_CLV_MLB = {
     "Full Game · Moneyline": "#00BFFF",
@@ -164,7 +190,7 @@ def _enrichir_df(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
     df = df.copy()
-    colonnes_numeriques = ["Cote", "Mise", "Cote_Fermeture", "CLV_Fermeture"]
+    colonnes_numeriques = ["Cote", "Mise", "Cote_Fermeture", "CLV_Fermeture", "CLV_Novig"]
     df = nettoyer_colonnes_numeriques(df, colonnes_numeriques)
     df = convertir_dates(df)
 
@@ -232,9 +258,9 @@ if statut_chargement == "missing":
     st.warning(
         "⚠️ Journaux MLB introuvables.\n\n"
         f"**Détail :** {source}\n\n"
-        "Le dashboard lit `sniper_history_SEC2026.csv` et `sniper_history_f5_SEC2026.csv` "
+        f"Le dashboard lit `{FICHIER_FG}` et `{FICHIER_F5}` "
         "(local, dossier PA `/data/`, ou URL PythonAnywhere). "
-        "Vérifiez que le bot MLB tourne et publie les CSV."
+        "Vérifiez que le bot MLB tourne et publie les CSV paper."
     )
     st.stop()
 
@@ -328,7 +354,7 @@ if not df_termines.empty:
     df_termines, max_dd_pct = calculer_max_drawdown(df_termines, "P&L", CAPITAL_INITIAL)
 
 df_clv_ok = (
-    df_termines[(df_termines["CLV_Fermeture"].notna()) & (df_termines["CLV_Fermeture"] != 0)]
+    df_termines[masque_clv_ok(df_termines)]
     if not df_termines.empty else pd.DataFrame()
 )
 clv_moy = df_clv_ok["CLV_Fermeture"].mean() if not df_clv_ok.empty else None
@@ -344,13 +370,27 @@ c5.metric("Paris en Attente", f"{len(df_attente)}")
 c6.metric(
     "CLV moyen",
     f"{clv_moy:+.2f} %" if clv_moy is not None else "N/A",
-    help=f"Sur {len(df_clv_ok)} paris clôturés avec CLV_Fermeture",
+    help=f"Clôture relevée sur {len(df_clv_ok)} / {len(df_termines)} paris",
 )
 c7.metric(
     "Edge moyen",
     f"{edge_moy:+.2f} %" if edge_moy is not None else "N/A",
     help=f"Sur {len(df_edge_ok)} paris avec edge enregistré",
 )
+
+if not df_termines.empty and "CLV_Novig" in df_termines.columns:
+    st.markdown("#### Battre la clôture Pinnacle")
+    st.caption("CLV no-vig = marge Pinnacle retirée. Au-dessus de 0, le prix pris a une valeur réelle.")
+    lignes_clv = []
+    for cat, sub in df_termines.groupby("Catégorie"):
+        rel = sub[masque_clv_ok(sub)]
+        lignes_clv.append({
+            "Marché": cat, "Paris": len(sub),
+            "Clôture relevée %": round(100 * len(rel) / len(sub), 1),
+            "CLV brute %": round(rel["CLV_Fermeture"].mean(), 2) if len(rel) else None,
+            "CLV no-vig %": round(rel["CLV_Novig"].mean(), 2) if len(rel) else None,
+        })
+    st.dataframe(pd.DataFrame(lignes_clv), use_container_width=True, hide_index=True)
 
 if not df_termines.empty and "Segment" in df_termines.columns:
     st.markdown("#### Comparaison Full Game vs F5")
@@ -420,11 +460,55 @@ with col_droite:
         st.write("Données insuffisantes.")
 
 # ==========================================
+# 🎯 CALIBRATION & BRIER
+# ==========================================
+st.markdown("---")
+st.subheader("🎯 Calibration du modèle (Brier)")
+st.caption(
+    "p_modèle = Edge + 1/cote à la prise, vs résultat réel. "
+    "0 = parfait · ~0.25 ≈ pile-ou-face. Complète le CLV (marché) par la justesse des probs."
+)
+
+df_cal = preparer_calibration_mlb(df_termines)
+if len(df_cal) >= 20:
+    brier = calculer_brier_score(df_cal)
+    gap_pp = (df_cal["outcome"].mean() - df_cal["p_model"].mean()) * 100
+    b1, b2, b3, b4 = st.columns(4)
+    b1.metric("Brier score", f"{brier:.4f}", help="0 = parfait · ~0.25 = aléatoire 50/50")
+    b2.metric("Paris analysés", len(df_cal))
+    b3.metric("Prob. moyenne modèle", f"{df_cal['p_model'].mean() * 100:.1f} %")
+    b4.metric(
+        "Win rate réel",
+        f"{df_cal['outcome'].mean() * 100:.1f} %",
+        f"gap {gap_pp:+.1f} pp",
+    )
+
+    col_cal_l, col_cal_r = st.columns(2)
+    with col_cal_l:
+        st.markdown("**Fiabilité par probabilité modèle**")
+        df_bins = calibration_par_probabilite_mlb(df_cal)
+        if not df_bins.empty:
+            st.plotly_chart(
+                creer_graphique_calibration_prob_mlb(df_bins),
+                use_container_width=True,
+            )
+        else:
+            st.info("Pas assez de paris dans les tranches de probabilité.")
+    with col_cal_r:
+        st.markdown("**Brier par marché** (≥ 3 paris)")
+        tb = tableau_brier_par_segment(df_cal, "Catégorie", min_n=3)
+        if not tb.empty:
+            st.dataframe(tb, use_container_width=True, hide_index=True)
+        else:
+            st.caption("Pas assez de données par marché.")
+else:
+    st.info("Calibration Brier : minimum 20 paris clôturés requis.")
+
+# ==========================================
 # 📡 PARIS EN ATTENTE
 # ==========================================
 st.markdown("---")
 st.subheader("📡 Radar MLB : Transactions en cours")
-
 if not df_attente.empty:
     df_att = df_attente.copy()
     colonnes_att = ["Date", "Match", "Pari", "Segment", "Cote", "Edge", "Mise", "CLV_Fermeture"]
@@ -451,6 +535,13 @@ if not df_attente.empty:
         st.dataframe(df_att, use_container_width=True)
 else:
     st.success("Aucun ordre en attente sur le marché.")
+
+from skips_journal import afficher_section_skips
+afficher_section_skips(
+    "journal_skips_mlb.csv",
+    url="https://chienblanc.pythonanywhere.com/data/journal_skips_mlb.csv",
+    titre="MLB — opportunités écartées",
+)
 
 # ==========================================
 # 🔍 ANALYSE PAR TRANCHES DE COTES
