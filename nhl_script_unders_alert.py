@@ -17,7 +17,7 @@ Usage :
   python nhl_script_unders_alert.py --report --slot 21   # même rapport + écarts 18h/21h
   python nhl_script_unders_alert.py --watch             # toutes les 5 min, gardiens Confirmed
   python nhl_script_unders_alert.py --watch-once        # un seul passage de surveillance
-  python nhl_script_unders_alert.py --daemon            # PA : surveillance 5 min dès 16h Paris
+  python nhl_script_unders_alert.py --daemon            # PA : surveillance dès 16h Paris jusqu'à 06h
   python nhl_script_unders_alert.py --week       # fenêtre multi-jours
   python nhl_script_unders_alert.py --refresh-saison
 """
@@ -83,7 +83,14 @@ ROTOWIRE_GOALIES = os.environ.get("NHL_SCRIPT_ROTOWIRE_GOALIES", "true").strip()
 SNAPSHOTS = Path(os.environ.get("NHL_SCRIPT_REPORT_SNAPSHOTS", "nhl_script_report_snapshots.json"))
 COMPARE_MIN = int(os.environ.get("NHL_SCRIPT_COMPARE_MIN", "20"))
 WATCH_MINUTES = float(os.environ.get("NHL_SCRIPT_WATCH_MINUTES", "5"))
+WATCH_FAST_MINUTES = float(os.environ.get("NHL_SCRIPT_WATCH_FAST_MINUTES", "1"))
+WATCH_FAST_BEFORE = int(os.environ.get("NHL_SCRIPT_WATCH_FAST_BEFORE", "45"))
+PREALERT = os.environ.get("NHL_SCRIPT_PREALERT", "true").strip().lower() in (
+    "1", "true", "yes", "oui",
+)
+PINNACLE_RETRIES = int(os.environ.get("NHL_SCRIPT_PINNACLE_RETRIES", "3"))
 WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock"))
+_NEXT_FAST_POLL = False
 _DFO_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
 _DFO_OK: dict[str, bool] = {}
 _ESPN_CACHE: dict[str, dict[tuple[str, str], dict]] = {}
@@ -393,11 +400,30 @@ def p_adversaire(st: dict, k: float) -> float | None:
     return blend(st["ns"], k, st["us"], st["uh"])
 
 
+def _paris_slate_bounds() -> tuple[datetime, datetime]:
+    """Fenêtre de la soirée NHL en heure de Paris : 16:00 → 06:00 le lendemain."""
+    from zoneinfo import ZoneInfo
+    paris = ZoneInfo("Europe/Paris")
+    now = datetime.now(paris)
+    slate_day = now.date() if now.hour >= 12 else now.date() - timedelta(days=1)
+    start = datetime(slate_day.year, slate_day.month, slate_day.day, 16, 0, tzinfo=paris)
+    end = start + timedelta(hours=14)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def _watch_window_open() -> bool:
+    """Surveillance de 16:00 jusqu'à 06:00 heure de Paris, y compris après minuit."""
+    hour = _paris_now().hour
+    return hour >= 16 or hour < 6
+
+
 def fetch_upcoming(jours: int, tonight_only: bool) -> list[dict]:
     today = datetime.now(timezone.utc).date()
     out: list[dict] = []
-    for i in range(jours + 1):
-        for g in fetch_score_day(today + timedelta(days=i)):
+    # La veille UTC reste nécessaire après minuit, quand la soirée NHL est encore en cours.
+    start_day = today - timedelta(days=1)
+    for i in range(jours + 2):
+        for g in fetch_score_day(start_day + timedelta(days=i)):
             if g.get("total") is not None:
                 continue
             if (g.get("state") or "").upper() in FINAUX:
@@ -407,8 +433,7 @@ def fetch_upcoming(jours: int, tonight_only: bool) -> list[dict]:
     games = sorted(by.values(), key=lambda x: x.get("start_utc") or "")
     if not tonight_only:
         return games
-    start_win = datetime(today.year, today.month, today.day, 17, 0, tzinfo=timezone.utc)
-    end_win = start_win + timedelta(hours=13)
+    start_win, end_win = _paris_slate_bounds()
     tonight = []
     for g in games:
         try:
@@ -823,6 +848,33 @@ def _pinnacle_book(event: dict) -> dict | None:
     )
 
 
+def _redact_secret(text: str) -> str:
+    key = os.environ.get("API_ODDS_KEY", "")
+    out = str(text)
+    if key:
+        out = out.replace(key, "***")
+    return out
+
+
+def _pinnacle_get(url: str, params: dict, label: str):
+    """GET Pinnacle avec nouvel essai immédiat en cas d'échec réseau ou HTTP."""
+    last = None
+    attempts = max(1, PINNACLE_RETRIES)
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(url, params=params, timeout=20)
+            if response.status_code == 200:
+                return response
+            last = f"HTTP {response.status_code}"
+        except Exception as e:
+            last = _redact_secret(e)
+        if attempt < attempts:
+            _log(f"{label} échec ({attempt}/{attempts}) : {last} — nouvel essai")
+            time.sleep(2)
+    _log(f"{label} indisponible après {attempts} essai(s) : {last}")
+    return None
+
+
 def fetch_pinnacle_board() -> list[dict]:
     """Une requête totals Pinnacle pour le slate NHL. Les alternates sont chargées ensuite."""
     if not PINNACLE:
@@ -832,42 +884,37 @@ def fetch_pinnacle_board() -> list[dict]:
     if not key:
         _log("API_ODDS_KEY absente — pas de comparaison Pinnacle")
         return []
-    try:
-        r = requests.get(
-            "https://api.the-odds-api.com/v4/sports/icehockey_nhl/odds/",
-            params={
-                "apiKey": key,
-                "regions": "eu",
-                "markets": "totals",
-                "bookmakers": "pinnacle",
-                "oddsFormat": "decimal",
-            },
-            timeout=20,
-        )
-        if r.status_code != 200:
-            _log(f"Pinnacle HTTP {r.status_code}")
-            return []
-        board = []
-        for ev in r.json() or []:
-            pin = _pinnacle_book(ev)
-            board.append(
-                {
-                    "id": ev.get("id"),
-                    "away": ev.get("away_team") or "",
-                    "home": ev.get("home_team") or "",
-                    "commence": ev.get("commence_time") or "",
-                    "pinnacle": bool(pin),
-                    "unders": _unders_from_markets(pin.get("markets") if pin else []),
-                    "alts_loaded": False,
-                }
-            )
-        _log(f"Pinnacle slate : {len(board)} match(s)")
-        if not board:
-            _log("Pinnacle : aucun match renvoyé")
-        return board
-    except Exception as e:
-        _log(f"Pinnacle erreur : {e}")
+    response = _pinnacle_get(
+        "https://api.the-odds-api.com/v4/sports/icehockey_nhl/odds/",
+        {
+            "apiKey": key,
+            "regions": "eu",
+            "markets": "totals",
+            "bookmakers": "pinnacle",
+            "oddsFormat": "decimal",
+        },
+        "Pinnacle",
+    )
+    if response is None:
         return []
+    board = []
+    for ev in response.json() or []:
+        pin = _pinnacle_book(ev)
+        board.append(
+            {
+                "id": ev.get("id"),
+                "away": ev.get("away_team") or "",
+                "home": ev.get("home_team") or "",
+                "commence": ev.get("commence_time") or "",
+                "pinnacle": bool(pin),
+                "unders": _unders_from_markets(pin.get("markets") if pin else []),
+                "alts_loaded": False,
+            }
+        )
+    _log(f"Pinnacle slate : {len(board)} match(s)")
+    if not board:
+        _log("Pinnacle : aucun match renvoyé")
+    return board
 
 
 def _event_matches(ev: dict, game: dict) -> bool:
@@ -890,31 +937,29 @@ def load_pinnacle_alternates(ev: dict) -> None:
     if ev.get("alts_loaded") or not ev.get("id") or not ev.get("pinnacle"):
         return
     key = os.environ.get("API_ODDS_KEY", "")
-    ev["alts_loaded"] = True
     if not key:
+        ev["alts_loaded"] = True
         return
-    try:
-        r = requests.get(
-            f"https://api.the-odds-api.com/v4/sports/icehockey_nhl/events/{ev['id']}/odds",
-            params={
-                "apiKey": key,
-                "regions": "eu",
-                "markets": "alternate_totals",
-                "bookmakers": "pinnacle",
-                "oddsFormat": "decimal",
-            },
-            timeout=20,
-        )
-        if r.status_code != 200:
-            _log(f"Pinnacle alternates HTTP {r.status_code} {ev.get('away')}@{ev.get('home')}")
-            return
-        pin = _pinnacle_book(r.json() or {})
-        if not pin:
-            _log(f"Pinnacle alternates absents {ev.get('away')}@{ev.get('home')}")
-            return
-        ev["unders"].update(_unders_from_markets(pin.get("markets")))
-    except Exception as e:
-        _log(f"Pinnacle alternates erreur {ev.get('away')}@{ev.get('home')}: {e}")
+    response = _pinnacle_get(
+        f"https://api.the-odds-api.com/v4/sports/icehockey_nhl/events/{ev['id']}/odds",
+        {
+            "apiKey": key,
+            "regions": "eu",
+            "markets": "alternate_totals",
+            "bookmakers": "pinnacle",
+            "oddsFormat": "decimal",
+        },
+        f"Pinnacle alternates {ev.get('away')}@{ev.get('home')}",
+    )
+    if response is None:
+        return
+    pin = _pinnacle_book(response.json() or {})
+    if not pin:
+        _log(f"Pinnacle alternates absents {ev.get('away')}@{ev.get('home')}")
+        ev["alts_loaded"] = True
+        return
+    ev["unders"].update(_unders_from_markets(pin.get("markets")))
+    ev["alts_loaded"] = True
 
 
 def attach_pinnacle(results: list[dict]) -> None:
@@ -1248,6 +1293,13 @@ def _paris_day() -> str:
     return datetime.now(ZoneInfo("Europe/Paris")).date().isoformat()
 
 
+def _paris_slate_day() -> str:
+    """Jour de la soirée NHL : après minuit, on reste sur la date de 16:00."""
+    now = _paris_now()
+    slate = now.date() if now.hour >= 12 else now.date() - timedelta(days=1)
+    return slate.isoformat()
+
+
 def load_snapshots() -> dict:
     if not SNAPSHOTS.is_file():
         return {"days": {}, "settled": []}
@@ -1511,8 +1563,62 @@ def _slate_still_open(upcoming: list[dict]) -> bool:
     return False
 
 
+def _needs_fast_poll(upcoming: list[dict]) -> bool:
+    """Vrai si un match commence bientôt et qu'au moins un gardien n'est pas Confirmed."""
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(minutes=max(1, WATCH_FAST_BEFORE))
+    for game in upcoming:
+        start = _parse_utc(game.get("start_utc"))
+        if not start or not (now < start <= horizon):
+            continue
+        ok, _ga, _gh, _note = dfo_both_confirmed(game)
+        if not ok:
+            return True
+    return False
+
+
+def _watch_wait_seconds(elapsed: float) -> float:
+    minutes = WATCH_FAST_MINUTES if _NEXT_FAST_POLL else WATCH_MINUTES
+    return max(5.0, minutes * 60 - elapsed)
+
+
+def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
+    kind = "prewatch" if prealert else "watch"
+    key = f"{kind}|{_paris_slate_day()}|{row['game_id']}|{float(row['line']):g}"
+    if deja_alerte(key):
+        _log(f"Déjà signalé : {key}")
+        return
+    cote = row.get("cote_min_gsax") or row.get("cote_min")
+    pin = row.get("pinnacle")
+    if prealert:
+        msg = (
+            f"Script Unders — pré-alerte, ne pas jouer encore\n"
+            f"{row['away']}@{row['home']} U{row['line']:g}\n"
+            f"Côte min {cote:.3f} | Pinnacle {pin:.3f}\n"
+            f"Gardiens pas encore tous Confirmed : {row.get('goalies')}\n"
+            f"Attendre la confirmation des deux gardiens."
+        )
+    else:
+        msg = (
+            f"Script Unders — ligne jouable\n"
+            f"{row['away']}@{row['home']} U{row['line']:g}\n"
+            f"Côte min {cote:.3f} | Pinnacle {pin:.3f}\n"
+            f"Gardiens Confirmed : {row.get('goalies')}"
+        )
+    if row.get("rotowire_note"):
+        msg += "\n" + row["rotowire_note"]
+    if dry_run:
+        _log("DRY-RUN Telegram:\n" + msg)
+        return
+    envoyer_telegram(msg)
+    enregistrer_alerte(key)
+    _log(f"Telegram envoyé : {key}")
+
+
 def watch_once(dry_run: bool) -> bool:
-    """Un passage : seulement les matchs dont les deux gardiens sont Confirmed."""
+    """Un passage : pré-alerte si la cote est bonne, alerte seulement si Confirmed."""
+    global _NEXT_FAST_POLL
+    _NEXT_FAST_POLL = False
     _clear_goalie_caches()
     season = refresh_season_cache(full=False)
     finished = merge_finished(load_db_games(), season)
@@ -1528,31 +1634,36 @@ def watch_once(dry_run: bool) -> bool:
         _log("Aucun match dans la fenêtre de ce soir")
         return False
     results = evaluate(upcoming, finished, live["priors"], require_confirmed=True)
-    if results:
-        attach_pinnacle(results)
+    pending: list[dict] = []
+    if PREALERT:
+        pending_games = []
+        for game in upcoming:
+            ok, _ga, _gh, note = dfo_both_confirmed(game)
+            if not ok:
+                pending_games.append(game)
+                _log(f"  pré-alerte possible {game['away']}@{game['home']} : {note}")
+        if pending_games:
+            pending = evaluate(pending_games, finished, live["priors"], require_confirmed=False)
+    priced = results + pending
+    if priced:
+        attach_pinnacle(priced)
     playable = [r for r in results if r.get("playable")]
     _log(f"Lignes jouables après Confirmed : {len(playable)}")
     for r in playable:
-        key = f"watch|{_paris_day()}|{r['game_id']}|{float(r['line']):g}"
-        if deja_alerte(key):
-            _log(f"Déjà signalé : {key}")
-            continue
-        cote = r.get("cote_min_gsax") or r.get("cote_min")
-        pin = r.get("pinnacle")
-        msg = (
-            f"Script Unders — ligne jouable\n"
-            f"{r['away']}@{r['home']} U{r['line']:g}\n"
-            f"Côte min {cote:.3f} | Pinnacle {pin:.3f}\n"
-            f"Gardiens Confirmed : {r.get('goalies')}"
+        _send_watch_alert(r, dry_run, prealert=False)
+
+    if PREALERT:
+        pre_rows = [r for r in pending if r.get("playable")]
+        _log(f"Pré-alertes cote bonne, gardiens non confirmés : {len(pre_rows)}")
+        for r in pre_rows:
+            _send_watch_alert(r, dry_run, prealert=True)
+
+    _NEXT_FAST_POLL = _needs_fast_poll(upcoming)
+    if _NEXT_FAST_POLL:
+        _log(
+            f"Contrôle rapide : gardien non confirmé dans les {WATCH_FAST_BEFORE} min, "
+            f"prochain passage dans {WATCH_FAST_MINUTES:g} min"
         )
-        if r.get("rotowire_note"):
-            msg += "\n" + r["rotowire_note"]
-        if dry_run:
-            _log("DRY-RUN Telegram:\n" + msg)
-        else:
-            envoyer_telegram(msg)
-            enregistrer_alerte(key)
-            _log(f"Telegram envoyé : {key}")
     return _slate_still_open(upcoming)
 
 
@@ -1604,12 +1715,12 @@ def daemon_loop(dry_run: bool) -> int:
         started = datetime.now(timezone.utc)
         now = _paris_now()
         try:
-            if now.hour >= 16:
+            if _watch_window_open():
                 watch_once(dry_run)
         except Exception as e:
             _log(f"Daemon erreur : {e}")
         elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-        wait = max(5.0, WATCH_MINUTES * 60 - elapsed)
+        wait = _watch_wait_seconds(elapsed) if _watch_window_open() else max(5.0, WATCH_MINUTES * 60 - elapsed)
         _log(f"Prochain passage daemon dans {wait:.0f}s")
         time.sleep(wait)
 
@@ -1632,7 +1743,7 @@ def watch_loop(dry_run: bool) -> int:
                 _log("Fin de surveillance : plus de match à venir dans la fenêtre")
                 return 0
             elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-            wait = max(5.0, WATCH_MINUTES * 60 - elapsed)
+            wait = _watch_wait_seconds(elapsed)
             _log(f"Prochain passage dans {wait:.0f}s")
             time.sleep(wait)
     finally:
