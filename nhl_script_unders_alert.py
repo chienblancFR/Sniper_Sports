@@ -1060,6 +1060,9 @@ def attach_pinnacle(results: list[dict], force: bool = True) -> None:
             if row.get("gsax_skip"):
                 note = row["gsax_skip"]
             row["pinnacle"] = price
+            row["pinnacle_over"] = (
+                (hit.get("overs") or {}).get(float(row["line"])) if hit else None
+            )
             row["pinnacle_note"] = note
             row["playable"] = note == "jouable"
 
@@ -1696,6 +1699,7 @@ def _record_watch_alert(row: dict) -> None:
         return
     cote = row.get("cote_min_gsax") or row.get("cote_min")
     prise = float(row["pinnacle"]) if row.get("pinnacle") is not None else None
+    over = float(row["pinnacle_over"]) if row.get("pinnacle_over") is not None else None
     rows.append(
         {
             "Slate": _paris_slate_day(),
@@ -1708,11 +1712,11 @@ def _record_watch_alert(row: dict) -> None:
             "Pinnacle": f"{prise:.3f}" if prise is not None else "",
             "Cote_Min": f"{float(cote):.3f}" if cote else "",
             "Goalies": row.get("goalies") or "",
-            "Close": "",
-            "Close_Over": "",
-            "Close_At": "",
-            "CLV": "",
-            "CLEV": "",
+            "Close": f"{prise:.3f}" if prise is not None else "",
+            "Close_Over": f"{over:.3f}" if over is not None else "",
+            "Close_At": _paris_now().strftime("%Y-%m-%d %H:%M") if prise is not None else "",
+            "CLV": _fmt_pct(_clv_pct(prise, prise)),
+            "CLEV": _fmt_pct(_clev_pct(prise, prise, over)),
         }
     )
     _save_watch_journal(rows)
@@ -1838,6 +1842,7 @@ def refresh_watch_closes(force: bool = False) -> None:
     )
     board = fetch_pinnacle_board(force=force or soon)
     if not board:
+        _log("Clôture Pinnacle inchangée : dernière cote conservée")
         return
     changed = False
     for row in open_rows:
@@ -1856,17 +1861,27 @@ def refresh_watch_closes(force: bool = False) -> None:
             continue
         close = (hit.get("unders") or {}).get(line)
         close_over = (hit.get("overs") or {}).get(line)
-        if close is None:
+        if close is None and close_over is None:
             continue
-        row["Close"] = f"{float(close):.3f}"
-        row["Close_Over"] = f"{float(close_over):.3f}" if close_over is not None else ""
+        if close is not None:
+            row["Close"] = f"{float(close):.3f}"
+        if close_over is not None:
+            row["Close_Over"] = f"{float(close_over):.3f}"
         row["Close_At"] = _paris_now().strftime("%Y-%m-%d %H:%M")
         try:
             prise = float(row["Pinnacle"])
         except (KeyError, TypeError, ValueError):
             prise = None
-        row["CLV"] = _fmt_pct(_clv_pct(prise, close))
-        row["CLEV"] = _fmt_pct(_clev_pct(prise, close, close_over))
+        try:
+            kept_close = float(row["Close"]) if row.get("Close") else None
+        except (TypeError, ValueError):
+            kept_close = None
+        try:
+            kept_over = float(row["Close_Over"]) if row.get("Close_Over") else None
+        except (TypeError, ValueError):
+            kept_over = None
+        row["CLV"] = _fmt_pct(_clv_pct(prise, kept_close))
+        row["CLEV"] = _fmt_pct(_clev_pct(prise, kept_close, kept_over))
         changed = True
     if changed or any(key not in (rows[0] or {}) for key in ("Close", "CLV", "CLEV")):
         _save_watch_journal(rows)
@@ -1968,9 +1983,9 @@ def maybe_morning_recap(dry_run: bool) -> None:
         game = finished.get(str(row.get("ID_Match")))
         label = f"{row.get('Away')}@{row.get('Home')} U{row.get('Line')}"
         cote = row.get("Pinnacle") or "n/a"
-        close = row.get("Close") or "n/a"
-        clv = f"{row.get('CLV')}%" if row.get("CLV") else "n/a"
-        clev = f"{row.get('CLEV')}%" if row.get("CLEV") else "n/a"
+        close = row.get("Close") if row.get("Close") not in (None, "") else "n/a"
+        clv = f"{row.get('CLV')}%" if row.get("CLV") not in (None, "") else "n/a"
+        clev = f"{row.get('CLEV')}%" if row.get("CLEV") not in (None, "") else "n/a"
         detail = f"cote {cote} · clôture {close} · CLV {clv} · CLEV {clev}"
         if not game:
             pending += 1
