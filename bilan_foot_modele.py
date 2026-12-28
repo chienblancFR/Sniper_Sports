@@ -25,6 +25,13 @@ BANDES_TIMING = (
     (24, 72, "24-72h"),
     (72, np.inf, ">72h"),
 )
+BANDES_LIMITE = (
+    (-np.inf, 500, "<500"),
+    (500, 1000, "500-999"),
+    (1000, 3000, "1000-2999"),
+    (3000, 10000, "3000-9999"),
+    (10000, np.inf, ">=10000"),
+)
 
 
 def _num(s) -> pd.Series:
@@ -89,6 +96,10 @@ def preparer_snapshots(snap: pd.DataFrame) -> pd.DataFrame:
     s["Event_ID"] = s["Event_ID"].astype(str)
     s["Marche"] = s["Marche"].astype(str)
     s["Selection"] = s["Selection"].astype(str)
+    if "Limite_Pinnacle" in s.columns:
+        s["Limite_Pinnacle"] = _num(s["Limite_Pinnacle"])
+    else:
+        s["Limite_Pinnacle"] = np.nan
     return s.dropna(subset=["Ts", "Cote"])
 
 
@@ -103,6 +114,10 @@ def _chemin_pari(pari: pd.Series, snap: pd.DataFrame) -> dict:
         "marge_cloture": np.nan,
         "marge_connue": False,
         "n_snapshots": 0,
+        "limite_ouverture": np.nan,
+        "limite_prise": np.nan,
+        "limite_cloture": np.nan,
+        "limite_connue": False,
     }
     if snap.empty or not pari.get("Event_ID") or pd.isna(pari.get("Event_ID")):
         return out
@@ -119,6 +134,7 @@ def _chemin_pari(pari: pd.Series, snap: pd.DataFrame) -> dict:
     out["n_snapshots"] = int(len(sous))
     if sous.empty:
         return out
+    _limites_depuis_snapshots(out, sous, pari)
 
     ts_prise = pd.to_datetime(pari.get("Date"), utc=True, errors="coerce")
     ts_ko = pd.to_datetime(pari.get("Kickoff"), utc=True, errors="coerce")
@@ -185,6 +201,27 @@ def _chemin_pari(pari: pd.Series, snap: pd.DataFrame) -> dict:
     return out
 
 
+def _limites_depuis_snapshots(out: dict, sous: pd.DataFrame, pari: pd.Series) -> None:
+    """Reconstruit les limites Pinnacle sans jamais regarder un snapshot après la prise."""
+    if "Limite_Pinnacle" not in sous.columns:
+        return
+    avec_lim = sous[sous["Limite_Pinnacle"].notna() & (sous["Limite_Pinnacle"] > 0)]
+    if avec_lim.empty:
+        return
+    out["limite_ouverture"] = float(avec_lim.iloc[0]["Limite_Pinnacle"])
+    ts_prise = pd.to_datetime(pari.get("Date"), utc=True, errors="coerce")
+    ts_ko = pd.to_datetime(pari.get("Kickoff"), utc=True, errors="coerce")
+    if pd.notna(ts_prise):
+        avant_prise = avec_lim[avec_lim["Ts"] <= ts_prise]
+        if not avant_prise.empty:
+            out["limite_prise"] = float(avant_prise.iloc[-1]["Limite_Pinnacle"])
+            out["limite_connue"] = True
+    if pd.notna(ts_ko):
+        avant_ko = avec_lim[avec_lim["Ts"] <= ts_ko]
+        if not avant_ko.empty:
+            out["limite_cloture"] = float(avant_ko.iloc[-1]["Limite_Pinnacle"])
+
+
 def enrichir(journal: pd.DataFrame, snapshots: pd.DataFrame) -> pd.DataFrame:
     """Une ligne par pari du nouveau modèle, avec les champs de bilan."""
     if journal is None or journal.empty:
@@ -230,13 +267,17 @@ def enrichir(journal: pd.DataFrame, snapshots: pd.DataFrame) -> pd.DataFrame:
     d["bande_ecart"] = d["ecart_modele_marche"].map(
         lambda v: "inconnu" if pd.isna(v) else ("modele sous marche" if v < -0.15 else ("modele au-dessus" if v > 0.15 else "proche"))
     )
-    d["liquidite_disponible"] = False
-    d["liquidite"] = "inconnue"
-
     snap = preparer_snapshots(snapshots)
     chemins = [_chemin_pari(r, snap) for _, r in d.iterrows()]
     extra = pd.DataFrame(chemins, index=d.index)
-    return pd.concat([d, extra], axis=1)
+    d = pd.concat([d, extra], axis=1)
+    d["limite_connue"] = d["limite_connue"].fillna(False).astype(bool)
+    d["liquidite_disponible"] = d["limite_connue"]
+    d["liquidite"] = np.where(d["limite_connue"], d["limite_prise"], np.nan)
+    d["bande_limite"] = d["limite_prise"].map(
+        lambda v: "inconnue" if pd.isna(v) else _bande(v, BANDES_LIMITE)
+    )
+    return d
 
 
 def _ligne_groupe(nom: str, g: pd.DataFrame) -> dict:
@@ -260,7 +301,15 @@ def _ligne_groupe(nom: str, g: pd.DataFrame) -> dict:
         "Ecart modele-marche": None if g["ecart_modele_marche"].dropna().empty else round(float(g["ecart_modele_marche"].mean()), 3),
         "% contre nous": None if not connus.any() else round(100 * float(baisse[connus].mean()), 1),
         "ROI (%)": None if mise <= 0 else round(100 * pl / mise, 1),
-        "Liquidite": "inconnue",
+        "n limite": int(g["limite_prise"].notna().sum()) if "limite_prise" in g.columns else 0,
+        "Limite med": (
+            None if "limite_prise" not in g.columns or g["limite_prise"].dropna().empty
+            else round(float(g["limite_prise"].median()), 0)
+        ),
+        "% limite <500": (
+            None if "limite_prise" not in g.columns or g["limite_prise"].dropna().empty
+            else round(100 * float((g["limite_prise"].dropna() < 500).mean()), 1)
+        ),
     }
 
 
@@ -275,6 +324,7 @@ def tableaux(d: pd.DataFrame) -> dict[str, pd.DataFrame]:
         "timing": "bande_timing",
         "ecart": "bande_ecart",
         "mouvement": "mouvement",
+        "liquidite": "bande_limite",
     }
     for nom, col in axes.items():
         rows = [_ligne_groupe(str(k), g) for k, g in d.groupby(col, dropna=False)]
@@ -294,10 +344,20 @@ def rapport_texte(d: pd.DataFrame) -> str:
     L = [
         "=== BILAN NOUVEAU MODELE FOOT ===",
         f"Paris : {len(d)} | CLEV : {n_clev}",
-        "Liquidite Pinnacle : inconnue. Le flux Odds API ne fournit pas de limite de mise.",
+        (
+            f"Limites Pinnacle connues a la prise : {int(d['limite_connue'].sum())} / {len(d)}"
+            if "limite_connue" in d.columns else
+            "Limites Pinnacle : inconnues. Snapshots trop anciens, ou bot pas encore redeploye."
+        ),
         f"Chemins complets : {int(d['chemin_complet'].sum())} / {len(d)}",
         f"Marges de cloture connues : {int(d['marge_connue'].sum())} / {len(d)}",
+        "La limite Pinnacle monte souvent par paliers a l'approche du KO : la lire avec le timing.",
     ]
+    if "limite_connue" in d.columns and int(d["limite_connue"].sum()) == 0:
+        L.append(
+            "Aucune limite reconstruite : snapshots trop anciens, ou bot pas encore redeploye. "
+            "Les paris deja pris restent inconnus tant qu'un backfill historique n'est pas fait."
+        )
     if n_clev < N_CLEV_CONCLUSION:
         n, moy, lo, hi = _ic95(d["clev"])
         ic = "N/A" if not np.isfinite(lo) else f"[{100*lo:+.2f} % ; {100*hi:+.2f} %]"
@@ -314,6 +374,7 @@ def rapport_texte(d: pd.DataFrame) -> str:
         ("Par timing", "timing"),
         ("Par ecart modele-marche", "ecart"),
         ("Par mouvement apres la prise", "mouvement"),
+        ("Par limite Pinnacle a la prise", "liquidite"),
     ):
         L += ["", titre, tabs[cle].to_string(index=False)]
     L += ["", "Par ligue, marche et cote", tabs["ligue_marche_cote"].head(40).to_string(index=False)]
@@ -337,20 +398,28 @@ def afficher_bilan(df_journal: pd.DataFrame, snapshots: pd.DataFrame) -> None:
     if d.empty:
         st.info("Aucun pari du nouveau modele dans ce filtre.")
         return
+    n_lim = int(d["limite_connue"].sum()) if "limite_connue" in d.columns else 0
     st.caption(
-        "Liquidite inconnue : le flux Pinnacle ne fournit pas de limite de mise. "
+        "Limite Pinnacle reconstruite depuis les snapshots, au dernier etat connu avant la prise. "
+        "Elle monte souvent par paliers a l'approche du KO : la lire avec le timing. "
         "Conclusion seulement a partir de 200 CLEV."
     )
+    if n_lim == 0:
+        st.info(
+            "Aucune limite Pinnacle reconstruite : snapshots trop anciens, ou bot pas encore redeploye. "
+            "Les paris deja pris restent inconnus tant qu'un backfill historique n'est pas fait."
+        )
     n_clev = int(d["clev"].notna().sum())
-    c = st.columns(4)
+    c = st.columns(5)
     c[0].metric("Paris nouveau modele", len(d))
     c[1].metric("CLEV", n_clev)
     c[2].metric("Chemins complets", int(d["chemin_complet"].sum()))
-    c[3].metric("Marges connues", int(d["marge_connue"].sum()))
+    c[3].metric("Limites connues", n_lim)
+    c[4].metric("Marges connues", int(d["marge_connue"].sum()))
     tabs = tableaux(d)
     choix = st.selectbox(
         "Decoupage",
-        ["ligue", "marche", "cote", "timing", "ecart", "mouvement", "ligue_marche_cote"],
+        ["ligue", "marche", "cote", "timing", "ecart", "mouvement", "liquidite", "ligue_marche_cote"],
         format_func=lambda x: {
             "ligue": "Ligue",
             "marche": "Marche",
@@ -358,6 +427,7 @@ def afficher_bilan(df_journal: pd.DataFrame, snapshots: pd.DataFrame) -> None:
             "timing": "Timing",
             "ecart": "Ecart modele-marche",
             "mouvement": "Mouvement apres la prise",
+            "liquidite": "Limite Pinnacle",
             "ligue_marche_cote": "Ligue, marche et cote",
         }[x],
         key="bilan_foot_decoupage",
@@ -386,7 +456,8 @@ def main() -> int:
             "Date", "ligue", "Marche", "Equipe", "Handicap", "Cote_Prise", "Heures_Avant_KO",
             "clv", "clev", "Edge", "lambda_total", "ecart_modele_marche", "ecart_proba",
             "mouvement", "cote_min_apres", "cote_max_apres", "marge_cloture", "marge_connue",
-            "chemin_complet", "liquidite", "Version_Modele",
+            "chemin_complet", "limite_ouverture", "limite_prise", "limite_cloture",
+            "limite_connue", "bande_limite", "liquidite", "Version_Modele",
         ]
         d[[c for c in cols if c in d.columns]].to_csv(args.csv_out, index=False, encoding="utf-8-sig")
     return 0
