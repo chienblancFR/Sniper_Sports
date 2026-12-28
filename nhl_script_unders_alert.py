@@ -61,6 +61,9 @@ K_BY_LINE = {
     7.5: float(os.environ.get("NHL_SCRIPT_K_7_5", "200")),
 }
 EDGE_MIN = float(os.environ.get("NHL_SCRIPT_EDGE_MIN", "0.07"))
+TWOX_SHRINK_N = float(os.environ.get("NHL_SCRIPT_TWOX_SHRINK_N", "20"))
+CALIB_MIN_ALERTS = 30
+CALIB_STATE = Path(os.environ.get("NHL_SCRIPT_CALIB_STATE", "nhl_script_calib_state.json"))
 JOURS_AVANCE = int(os.environ.get("NHL_SCRIPT_JOURS_AVANCE", "2"))
 TONIGHT_ONLY = os.environ.get("NHL_SCRIPT_TONIGHT_ONLY", "true").strip().lower() in (
     "1", "true", "yes", "oui",
@@ -156,7 +159,9 @@ def _k_for_line(line: float) -> float:
     return float(K_BY_LINE.get(line, 100.0))
 
 
-def cote_min_requise(p_match: float, edge: float = EDGE_MIN) -> float | None:
+def cote_min_requise(p_match: float, edge: float | None = None) -> float | None:
+    if edge is None:
+        edge = _effective_edge()
     denom = p_match - edge
     if denom <= 1e-9:
         return None
@@ -393,18 +398,68 @@ def twox_rate(seq, seasons: set[int]) -> tuple[float | None, int]:
     return (succ / n, n) if n else (None, 0)
 
 
+def _load_calib_state() -> dict:
+    if not CALIB_STATE.is_file():
+        return {}
+    try:
+        data = json.loads(CALIB_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _effective_twox_shrink() -> float:
+    state = _load_calib_state()
+    try:
+        return float(state.get("twox_shrink_n", TWOX_SHRINK_N))
+    except (TypeError, ValueError):
+        return TWOX_SHRINK_N
+
+
+def _effective_edge() -> float:
+    state = _load_calib_state()
+    try:
+        return float(state.get("edge_min", EDGE_MIN))
+    except (TypeError, ValueError):
+        return EDGE_MIN
+
+
+def _league_twox(priors: dict, line: float) -> float | None:
+    succ = n = 0
+    suffix = f"|{line:g}"
+    for key, pr in (priors or {}).items():
+        if not str(key).endswith(suffix):
+            continue
+        n += int(pr.get("twox_n") or 0)
+        succ += int(pr.get("twox_succ") or 0)
+    if n <= 0:
+        return None
+    return succ / n
+
+
+def _shrink_twox(tw: float | None, n: int, league: float | None, shrink_n: float) -> float | None:
+    if tw is None:
+        return None
+    if league is None or shrink_n <= 0 or n <= 0:
+        return tw
+    w = n / (n + shrink_n)
+    return w * tw + (1.0 - w) * league
+
+
 def team_stats(seq, cur_season: int, line: float, team: str, priors: dict) -> dict:
     hist = {s for _d, s, _u in seq if s < cur_season}
     uh, _nh = under_rate(seq, hist) if hist else (None, 0)
     us, ns = under_rate(seq, {cur_season})
-    tw, _n2 = twox_rate(seq, hist if hist else {cur_season})
+    tw, tw_n = twox_rate(seq, hist if hist else {cur_season})
     pr = priors.get(_pkey(team, line))
     if pr:
         if int(pr.get("under_n") or 0) > 0:
             uh = pr["under_succ"] / pr["under_n"]
         if int(pr.get("twox_n") or 0) > 0:
             tw = pr["twox_succ"] / pr["twox_n"]
-    return {"uh": uh, "us": us, "tw": tw, "ns": ns, "ser": serie_over(seq)}
+            tw_n = int(pr["twox_n"])
+    tw = _shrink_twox(tw, int(tw_n or 0), _league_twox(priors, line), _effective_twox_shrink())
+    return {"uh": uh, "us": us, "tw": tw, "tw_n": tw_n, "ns": ns, "ser": serie_over(seq)}
 
 
 def blend(n: int, k: float, saison: float | None, prior: float | None) -> float | None:
@@ -1677,7 +1732,7 @@ def _watch_key(kind: str, row: dict) -> str:
 WATCH_JOURNAL_FIELDS = [
     "Slate", "Date", "ID_Match", "Start", "Home", "Away", "Line",
     "Pinnacle", "Cote_Min", "Goalies",
-    "Close", "Close_Over", "Close_At", "CLV", "CLEV",
+    "Close", "Close_Over", "Close_At", "CLV", "CLEV", "P_Under",
 ]
 
 
@@ -1736,6 +1791,7 @@ def _record_watch_alert(row: dict) -> None:
             "Close_At": _paris_now().strftime("%Y-%m-%d %H:%M") if prise is not None else "",
             "CLV": _fmt_pct(_clv_pct(prise, prise)),
             "CLEV": _fmt_pct(_clev_pct(prise, prise, over)),
+            "P_Under": f"{float(row.get('p_adj') or row.get('p_match')):.4f}" if (row.get("p_adj") or row.get("p_match")) else "",
         }
     )
     _save_watch_journal(rows)
@@ -1761,6 +1817,8 @@ def _update_watch_alert(row: dict) -> None:
             item["Close_At"] = _paris_now().strftime("%Y-%m-%d %H:%M")
             item["CLV"] = _fmt_pct(_clv_pct(prise, prise))
             item["CLEV"] = _fmt_pct(_clev_pct(prise, prise, over))
+            p_under = row.get("p_adj") or row.get("p_match")
+            item["P_Under"] = f"{float(p_under):.4f}" if p_under else ""
             break
     _save_watch_journal(rows)
 
@@ -2079,7 +2137,75 @@ def _cumulative_watch_stats(finished: dict) -> list[str]:
         f"CLV {_fmt_ic(_mean_ic(clvs))}",
         f"CLEV {_fmt_ic(_mean_ic(clevs))}",
         "L'intervalle à 95 % indique si l'écart à 0 peut encore venir du hasard.",
+        *_calibration_lines(finished),
     ]
+
+
+def _settled_calibration(finished: dict) -> dict:
+    probs = []
+    unders = []
+    clevs = []
+    for row in _load_watch_journal():
+        game = finished.get(str(row.get("ID_Match")))
+        if not game:
+            continue
+        try:
+            line = float(row["Line"])
+            total = int(game["total"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        unders.append(1.0 if total < line else 0.0)
+        try:
+            if row.get("P_Under") not in (None, ""):
+                probs.append(float(row["P_Under"]))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if row.get("CLEV") not in (None, ""):
+                clevs.append(float(row["CLEV"]))
+        except (TypeError, ValueError):
+            pass
+    return {
+        "n": len(unders),
+        "p_moy": (sum(probs) / len(probs)) if probs else None,
+        "under_rate": (sum(unders) / len(unders)) if unders else None,
+        "clev_moy": (sum(clevs) / len(clevs)) if clevs else None,
+        "n_prob": len(probs),
+    }
+
+
+def _calibration_lines(finished: dict) -> list[str]:
+    stats = _settled_calibration(finished)
+    p_txt = f"{stats['p_moy']:.1%}" if stats["p_moy"] is not None else "n/a"
+    u_txt = f"{stats['under_rate']:.1%}" if stats["under_rate"] is not None else "n/a"
+    c_txt = f"{stats['clev_moy']:+.2f} %" if stats["clev_moy"] is not None else "n/a"
+    lines = [
+        "Calibration des alertes réglées",
+        f"Probabilité moyenne annoncée : {p_txt}",
+        f"Taux d'under obtenu : {u_txt}",
+        f"CLEV moyenne : {c_txt}",
+    ]
+    if stats["n"] < CALIB_MIN_ALERTS:
+        lines.append(f"Pas de correction automatique avant {CALIB_MIN_ALERTS} alertes réglées ({stats['n']}/{CALIB_MIN_ALERTS}).")
+        return lines
+    if (
+        stats["p_moy"] is not None
+        and stats["under_rate"] is not None
+        and stats["p_moy"] - stats["under_rate"] >= 0.05
+    ):
+        state = _load_calib_state()
+        if not state.get("tightened"):
+            state["twox_shrink_n"] = _effective_twox_shrink() + 10
+            state["tightened"] = "shrink"
+            state["n"] = stats["n"]
+            CALIB_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            _log(f"Calibration : shrink 2X porté à {state['twox_shrink_n']}")
+            lines.append(f"Correction limitée : shrink 2X porté à {state['twox_shrink_n']}.")
+        else:
+            lines.append("Correction déjà appliquée : pas de second durcissement automatique.")
+    else:
+        lines.append("Écart sous 5 points : pas de correction automatique.")
+    return lines
 
 
 def _load_recap_state() -> dict:

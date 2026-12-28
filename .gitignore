@@ -12,6 +12,7 @@ data/tennis/sackmann/
 data/tennis/state_cache.pkl
 journal_trading_tennis.csv
 journal_skips_*.csv
+journal_evaluations_*.csv
 
 # Foot CLV hunter (paper + dataset lourd)
 historique_clv.csv
@@ -33,6 +34,7 @@ data/moneypuck/seasonSummary/
 journal_script_unders_nhl.csv
 journal_script_unders_watch.csv
 nhl_script_watch_recap.json
+nhl_script_calib_state.json
 memoire_script_unders_nhl.txt
 nhl_script_report_snapshots.json
 nhl_script_watch.lock
