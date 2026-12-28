@@ -20,6 +20,8 @@ def main() -> int:
     ap.add_argument("--marge", type=float, default=None, help="Marge Pinnacle clôture (défaut selon sport)")
     ap.add_argument("--sims", type=int, default=5000)
     ap.add_argument("--depuis", default=None, help="Date min YYYY-MM-DD")
+    ap.add_argument("--comparer-maj", action="store_true",
+                    help="Bilan avant/après la mise à jour (version modèle vide vs renseignée)")
     ap.add_argument("--out", default=None, help="Fichier texte de sortie (sinon console)")
     args = ap.parse_args()
 
@@ -36,6 +38,12 @@ def main() -> int:
             blocs.append(f"=== {sp.upper()} === journal introuvable ou vide")
             continue
         unite = "€" if sp in ("nhl", "nba") else "U"
+        if args.comparer_maj:
+            blocs.append(strat.rapport_avant_apres(d, sp, marge=args.marge))
+            _, apres = strat.decouper_maj(d)
+            if not apres.empty:
+                blocs.append(strat.rapport_texte(apres, sp, marge=args.marge, n_sims=args.sims, unite=unite))
+            continue
         blocs.append(strat.rapport_texte(d, sp, marge=args.marge, n_sims=args.sims, unite=unite))
     texte = ("\n\n" + "─" * 70 + "\n\n").join(blocs)
     if args.out:

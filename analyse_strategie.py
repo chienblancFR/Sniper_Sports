@@ -27,6 +27,9 @@ import pandas as pd
 SPORTS = ("foot", "foot_clv", "nhl", "nba", "mlb", "tennis")
 _MLB_TAG = os.environ.get("MLB_SAISON_TAG", "SEC2027").strip() or "SEC2027"
 
+# Pas de conclusion de direction avant ce nombre de CLV / CLEV.
+N_CLV_DIRECTION = 200
+
 # Marge Pinnacle typique à la clôture (overround 2 issues) — sert à convertir CLV brute en ROI attendu
 MARGE_CLOTURE_DEFAUT = {
     "foot": 0.025, "foot_clv": 0.025, "nhl": 0.030, "nba": 0.030, "mlb": 0.030, "tennis": 0.040,
@@ -213,6 +216,12 @@ def normaliser(df: pd.DataFrame, sport: str) -> pd.DataFrame:
     else:
         out.loc[out["clv"] == 0, "clv"] = np.nan  # 0 exact = close non capturée (placeholder = cote prise)
     out["date"] = pd.to_datetime(out["date"], errors="coerce", utc=True, format="mixed").dt.tz_convert(None)
+    if "Version_Modele" in d.columns:
+        out["version"] = d["Version_Modele"].fillna("").astype(str).str.strip()
+        out.loc[out["version"].isin(["nan", "None", "—"]), "version"] = ""
+    else:
+        out["version"] = ""
+    out["heures"] = _num(_col(d, "Heures_Avant_KO"))
     out = out[(out["cote"] > 1) & (out["mise"] > 0)]
     return out.sort_values("date", na_position="first").reset_index(drop=True)
 
@@ -451,11 +460,14 @@ def verdict(sc: StatsCLV, sr: StatsResultats, sport: str) -> Verdict:
     """Le juge est l'EV estimée (CLV hors marge) : battre la clôture brute ne suffit pas,
     il faut la battre de plus que la marge Pinnacle."""
     v = Verdict()
-    ok = sc.n >= 30
+    ok = sc.n >= N_CLV_DIRECTION
     clv_txt = f"CLV brute {sc.moy:+.2%} (t={sc.t:.1f})" if sc.n > 1 else "CLV brute N/A"
     ev_txt = f"EV estimée {sc.roi_attendu:+.2%} (t={sc.ev_t:.1f})" if np.isfinite(sc.ev_t) else "EV estimée N/A"
     if not ok:
-        v.clv = f"Seulement {sc.n} paris avec CLV — trop tôt (viser ≥ 100)."
+        ic = ""
+        if np.isfinite(sc.ev_ic95[0]) and np.isfinite(sc.ev_ic95[1]):
+            ic = f" IC95 CLEV/EV [{sc.ev_ic95[0]:+.2%} ; {sc.ev_ic95[1]:+.2%}]."
+        v.clv = f"Seulement {sc.n} paris avec CLV — trop tôt (viser ≥ {N_CLV_DIRECTION}).{ic}"
     elif sc.ev_t >= 2:
         v.clv = f"{ev_txt} significativement positive ; {clv_txt}. Le marché valide les prises."
     elif sc.ev_t <= -2 and np.isfinite(sc.t) and sc.t >= 2:
@@ -525,7 +537,10 @@ def rapport_texte(d: pd.DataFrame, sport: str, marge: float | None = None,
          if sc.n else "   aucune CLV tracée",
          ]
     if sc.n > 1:
+        clev = stats_intervalle(d["clv_novig"] if "clv_novig" in d.columns else [])
         L += [f"   t={sc.t:.2f}  p={sc.p:.3f}  IC95=[{_pct(sc.ic95[0])} ; {_pct(sc.ic95[1])}]",
+              f"   CLEV n={clev['n']}  moyenne={_pct(clev['moy'])}  "
+              f"IC95=[{_pct(clev['ic95'][0])} ; {_pct(clev['ic95'][1])}]",
               f"   EV estimée (ROI attendu) = {_pct(sc.roi_attendu)}  t={sc.ev_t:.2f}  "
               f"IC95=[{_pct(sc.ev_ic95[0])} ; {_pct(sc.ev_ic95[1])}]  ({sc.source_roi})",
               f"   paris requis pour t=2 : {sc.n_requis:,.0f}".replace(",", " ") if np.isfinite(sc.n_requis) else ""]
@@ -563,6 +578,190 @@ def rapport_texte(d: pd.DataFrame, sport: str, marge: float | None = None,
 
 
 # ──────────────────────────────────────────────────────────────
+# Avant / après mise à jour
+# ──────────────────────────────────────────────────────────────
+def stats_intervalle(vals) -> dict:
+    """Moyenne, t et IC95 d'une série de CLV ou de CLEV, en fraction."""
+    v = pd.to_numeric(pd.Series(vals), errors="coerce").dropna()
+    n = int(len(v))
+    out = {"n": n, "moy": float("nan"), "t": float("nan"), "ic95": (float("nan"), float("nan"))}
+    if n == 0:
+        return out
+    out["moy"] = float(v.mean())
+    if n > 1:
+        std = float(v.std(ddof=1))
+        if std > 0:
+            se = std / math.sqrt(n)
+            out["t"] = out["moy"] / se
+            out["ic95"] = (out["moy"] - 1.96 * se, out["moy"] + 1.96 * se)
+    return out
+
+
+def decouper_maj(d: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Avant = paris sans version (ancien modèle). Après = version renseignée (refonte)."""
+    if d is None or d.empty or "version" not in d.columns:
+        vide = d.iloc[0:0] if d is not None else pd.DataFrame()
+        return vide, vide
+    v = d["version"].fillna("").astype(str).str.strip()
+    return d[v.eq("")].copy(), d[v.ne("")].copy()
+
+
+def _welch(a: pd.Series, b: pd.Series) -> tuple[float, float]:
+    """t et p de Welch : la moyenne de `b` diffère-t-elle de celle de `a` ?"""
+    a = pd.to_numeric(a, errors="coerce").dropna()
+    b = pd.to_numeric(b, errors="coerce").dropna()
+    if len(a) < 2 or len(b) < 2:
+        return float("nan"), float("nan")
+    va, vb = float(a.var(ddof=1)), float(b.var(ddof=1))
+    se = math.sqrt(va / len(a) + vb / len(b))
+    if se <= 0:
+        return float("nan"), float("nan")
+    t = (float(b.mean()) - float(a.mean())) / se
+    return t, _pval_bilat(t)
+
+
+def _ligne_periode(nom: str, d: pd.DataFrame, marge: float) -> dict:
+    sc = analyser_clv(d, marge)
+    sr = analyser_resultats(d)
+    heures = d["heures"].dropna() if "heures" in d.columns else pd.Series(dtype=float)
+    nv = d["clv_novig"].dropna() if "clv_novig" in d.columns else pd.Series(dtype=float)
+    clev = stats_intervalle(nv)
+    return {
+        "Période": nom,
+        "Paris": int(len(d)),
+        "Réglés": sr.n,
+        "En cours": int((~d["regle"]).sum()) if len(d) else 0,
+        "n CLV": sc.n,
+        "CLV brute": sc.moy,
+        "IC95 CLV bas": sc.ic95[0],
+        "IC95 CLV haut": sc.ic95[1],
+        "% CLV>0": sc.pct_pos,
+        "n CLEV": clev["n"],
+        "CLEV": clev["moy"],
+        "IC95 CLEV bas": clev["ic95"][0],
+        "IC95 CLEV haut": clev["ic95"][1],
+        "EV estimée": sc.roi_attendu,
+        "P&L": sr.pl,
+        "ROI": sr.roi,
+        "H avant KO médian": float(heures.median()) if len(heures) else float("nan"),
+        "_sc": sc,
+        "_sr": sr,
+        "_clev": clev,
+    }
+
+
+def comparer_avant_apres(d: pd.DataFrame, marge: float) -> dict:
+    """Bilan CLV / résultats avant vs après la mise à jour, sans conclure trop tôt."""
+    avant, apres = decouper_maj(d)
+    la, lb = _ligne_periode("Avant", avant, marge), _ligne_periode("Après", apres, marge)
+    t_clv, p_clv = _welch(avant["clv"], apres["clv"]) if len(avant) and len(apres) else (float("nan"), float("nan"))
+    versions = sorted({v for v in apres.get("version", pd.Series(dtype=str)).astype(str) if v})
+    niveau, message = "warning", ""
+    n_juge = lb["n CLEV"] if lb["n CLEV"] else lb["n CLV"]
+    ic = lb["_clev"]["ic95"] if lb["n CLEV"] else lb["_sc"].ic95
+    ic_txt = (
+        f"IC95 [{_pct(ic[0])} ; {_pct(ic[1])}]"
+        if np.isfinite(ic[0]) and np.isfinite(ic[1]) else "IC95 N/A"
+    )
+    if n_juge < N_CLV_DIRECTION:
+        mesure = "CLEV" if lb["n CLEV"] else "CLV"
+        valeur = lb["CLEV"] if lb["n CLEV"] else lb["CLV brute"]
+        message = (
+            f"Trop tôt pour dire si l'on va dans la bonne direction : "
+            f"{lb['Paris']} paris après la mise à jour, dont {lb['n CLV']} CLV "
+            f"et {lb['n CLEV']} CLEV. Il faut au moins {N_CLV_DIRECTION} CLEV. "
+            f"Pour l'instant, {mesure} {_pct(valeur)}, {ic_txt}."
+        )
+    else:
+        clev = lb["CLEV"] if lb["n CLEV"] else lb["EV estimée"]
+        if np.isfinite(ic[0]) and ic[0] > 0:
+            niveau = "success"
+            message = (
+                f"Bonne direction : CLEV {_pct(clev)}, {ic_txt}. "
+                f"L'intervalle est entièrement au-dessus de zéro."
+            )
+        elif np.isfinite(ic[1]) and ic[1] < 0:
+            niveau = "error"
+            message = (
+                f"Mauvaise direction : CLEV {_pct(clev)}, {ic_txt}. "
+                f"L'intervalle est entièrement sous zéro : le prix juste de clôture n'est pas battu."
+            )
+        else:
+            message = (
+                f"CLEV {_pct(clev)}, {ic_txt}. "
+                f"L'intervalle traverse zéro : la direction n'est pas encore tranchée."
+            )
+    return {
+        "avant": la, "apres": lb, "t_clv": t_clv, "p_clv": p_clv,
+        "versions": versions, "niveau": niveau, "message": message,
+        "n_avant": int(len(avant)), "n_apres": int(len(apres)),
+    }
+
+
+def tableau_avant_apres(cmp: dict) -> pd.DataFrame:
+    rows = []
+    for cle in ("avant", "apres"):
+        r = {k: v for k, v in cmp[cle].items() if not k.startswith("_")}
+        rows.append(r)
+    df = pd.DataFrame(rows)
+    for col in (
+        "CLV brute", "IC95 CLV bas", "IC95 CLV haut", "% CLV>0",
+        "CLEV", "IC95 CLEV bas", "IC95 CLEV haut", "EV estimée", "ROI",
+    ):
+        if col in df.columns:
+            df[col] = df[col].map(lambda x: round(x * 100, 2) if pd.notna(x) else np.nan)
+    df = df.rename(columns={
+        "CLV brute": "CLV brute (%)",
+        "IC95 CLV bas": "IC95 CLV bas (%)",
+        "IC95 CLV haut": "IC95 CLV haut (%)",
+        "% CLV>0": "% CLV>0",
+        "CLEV": "CLEV (%)",
+        "IC95 CLEV bas": "IC95 CLEV bas (%)",
+        "IC95 CLEV haut": "IC95 CLEV haut (%)",
+        "EV estimée": "EV estimée (%)",
+        "ROI": "ROI (%)",
+        "P&L": "P&L (U)",
+    })
+    if "P&L" in df.columns:
+        df["P&L"] = df["P&L"].map(lambda x: round(x, 2) if pd.notna(x) else np.nan)
+    if "H avant KO médian" in df.columns:
+        df["H avant KO médian"] = df["H avant KO médian"].map(lambda x: round(x, 1) if pd.notna(x) else np.nan)
+    return df
+
+
+def rapport_avant_apres(d: pd.DataFrame, sport: str, marge: float | None = None) -> str:
+    marge = MARGE_CLOTURE_DEFAUT.get(sport, 0.03) if marge is None else marge
+    cmp = comparer_avant_apres(d, marge)
+    versions = ", ".join(cmp["versions"]) if cmp["versions"] else "aucune"
+    L = [
+        f"=== AVANT / APRÈS MISE À JOUR — {sport.upper()} ===",
+        f"Versions après : {versions}",
+        "Coupure : version modèle vide = avant ; version renseignée = après.",
+        "",
+    ]
+    for cle, titre in (("avant", "AVANT"), ("apres", "APRÈS")):
+        r = cmp[cle]
+        L += [
+            titre,
+            f"   paris={r['Paris']}  réglés={r['Réglés']}  en cours={r['En cours']}",
+            f"   CLV brute n={r['n CLV']}  moy={_pct(r['CLV brute'])}  "
+            f"IC95=[{_pct(r['IC95 CLV bas'])} ; {_pct(r['IC95 CLV haut'])}]  "
+            f"% > 0 = {_pct(r['% CLV>0']) if np.isfinite(r['% CLV>0']) else 'N/A'}",
+            f"   CLEV n={r['n CLEV']}  moy={_pct(r['CLEV'])}  "
+            f"IC95=[{_pct(r['IC95 CLEV bas'])} ; {_pct(r['IC95 CLEV haut'])}]",
+            f"   EV estimée={_pct(r['EV estimée'])}",
+            f"   P&L={r['P&L']:+.2f}  ROI={_pct(r['ROI'])}" if r["Réglés"] else "   aucun pari réglé",
+            f"   délai médian avant KO={r['H avant KO médian']:.1f} h" if np.isfinite(r["H avant KO médian"]) else "   délai avant KO : non tracé",
+            "",
+        ]
+    if cmp["apres"]["n CLEV"] >= N_CLV_DIRECTION and np.isfinite(cmp["t_clv"]):
+        L.append(f"Écart de CLV brute après − avant : t={cmp['t_clv']:.2f}  p={cmp['p_clv']:.3f}")
+        L.append("")
+    L += ["DIRECTION", f"   {cmp['message']}"]
+    return "\n".join(L)
+
+
+# ──────────────────────────────────────────────────────────────
 # Onglet Streamlit
 # ──────────────────────────────────────────────────────────────
 def afficher_onglet_strategie(df_brut: pd.DataFrame, sport: str, unite: str = "U",
@@ -579,6 +778,29 @@ def afficher_onglet_strategie(df_brut: pd.DataFrame, sport: str, unite: str = "U
                             float(MARGE_CLOTURE_DEFAUT.get(sport, 0.03)), 0.005, format="%.3f",
                             key=f"{k}_marge",
                             help="Sert à convertir la CLV brute en ROI attendu : (1+CLV)/(1+marge) − 1.")
+    if "version" in d.columns and d["version"].astype(str).str.strip().ne("").any():
+        cmp = comparer_avant_apres(d, marge)
+        st.subheader("Avant / après la mise à jour")
+        getattr(st, cmp["niveau"])(cmp["message"])
+        st.dataframe(tableau_avant_apres(cmp), use_container_width=True, hide_index=True)
+        if cmp["versions"]:
+            st.caption("Après = " + ", ".join(cmp["versions"]) + ". Avant = paris sans version modèle.")
+        st.caption(
+            "CLEV = CLV sans la marge, comparée au prix juste de clôture. "
+            "L'IC95 dit dans quelle fourchette se trouve la vraie moyenne."
+        )
+        if cmp["avant"]["n CLEV"] < 30:
+            st.caption(
+                f"CLEV avant : seulement {cmp['avant']['n CLEV']} pari(s) tracé(s). "
+                "La comparaison avant/après se lit surtout sur la CLV brute."
+            )
+        vue = st.radio("Période analysée ci-dessous", ["Tout", "Avant", "Après"], horizontal=True, key=f"{k}_periode")
+        if vue != "Tout":
+            avant, apres = decouper_maj(d)
+            d = avant if vue == "Avant" else apres
+            if d.empty:
+                st.info("Aucun pari dans cette période.")
+                return
     sc = analyser_clv(d, marge)
     roi_h = ev_par_pari(d, marge)
     sr = analyser_resultats(d, roi_hyp=roi_h if sc.n else None)
@@ -587,14 +809,20 @@ def afficher_onglet_strategie(df_brut: pd.DataFrame, sport: str, unite: str = "U
 
     t1, t2, t3 = st.tabs(["1️⃣ CLV", "2️⃣ Résultats réels", "3️⃣ Simulateur de variance"])
     with t1:
+        clev = stats_intervalle(d["clv_novig"] if "clv_novig" in d.columns else [])
         c = st.columns(5)
         c[0].metric("Paris avec CLV", sc.n)
-        c[1].metric("CLV moyenne", _pct(sc.moy), help=f"IC95 [{_pct(sc.ic95[0])} ; {_pct(sc.ic95[1])}]")
-        c[2].metric("t-stat", f"{sc.t:.2f}" if np.isfinite(sc.t) else "N/A",
-                    help=f"p = {sc.p:.3f}" if np.isfinite(sc.p) else None)
-        c[3].metric("% CLV > 0", f"{sc.pct_pos:.0%}" if sc.n else "N/A")
-        c[4].metric("EV estimée", _pct(sc.roi_attendu),
-                    help=f"{sc.source_roi} · t={sc.ev_t:.2f} · IC95 [{_pct(sc.ev_ic95[0])} ; {_pct(sc.ev_ic95[1])}]")
+        c[1].metric("CLV brute", _pct(sc.moy), help=f"IC95 [{_pct(sc.ic95[0])} ; {_pct(sc.ic95[1])}]")
+        c[2].metric(
+            "IC95 CLV",
+            f"{_pct(sc.ic95[0])} → {_pct(sc.ic95[1])}" if np.isfinite(sc.ic95[0]) else "N/A",
+        )
+        c[3].metric("CLEV", _pct(clev["moy"]), help="CLV sans la marge, prix juste de clôture.")
+        c[4].metric(
+            "IC95 CLEV",
+            f"{_pct(clev['ic95'][0])} → {_pct(clev['ic95'][1])}" if np.isfinite(clev["ic95"][0]) else "N/A",
+            help=f"n = {clev['n']}",
+        )
         if np.isfinite(sc.n_requis) and sc.n:
             st.caption(f"À ce niveau de CLV, il faut ~{sc.n_requis:,.0f} paris pour atteindre t = 2.".replace(",", " "))
         dc = d.dropna(subset=["clv"])
