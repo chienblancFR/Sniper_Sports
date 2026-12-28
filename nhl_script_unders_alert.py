@@ -100,6 +100,7 @@ MORNING_RECAP = os.environ.get("NHL_SCRIPT_MORNING_RECAP", "true").strip().lower
 MORNING_RECAP_HOUR = int(os.environ.get("NHL_SCRIPT_MORNING_RECAP_HOUR", "10"))
 CLOSE_FORCE_MIN = int(os.environ.get("NHL_SCRIPT_CLOSE_FORCE_MIN", "15"))
 CLOSE_FAST_MINUTES = float(os.environ.get("NHL_SCRIPT_CLOSE_FAST_MINUTES", "1"))
+URGENT_MINUTES = int(os.environ.get("NHL_SCRIPT_URGENT_MINUTES", "10"))
 WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock"))
 WATCH_JOURNAL = Path(os.environ.get("NHL_SCRIPT_WATCH_JOURNAL", "journal_script_unders_watch.csv"))
 WATCH_RECAP_STATE = Path(os.environ.get("NHL_SCRIPT_WATCH_RECAP_STATE", "nhl_script_watch_recap.json"))
@@ -1740,10 +1741,120 @@ def _record_watch_alert(row: dict) -> None:
     _save_watch_journal(rows)
 
 
-def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
-    key = _watch_key("prewatch" if prealert else "watch", row)
+def _update_watch_alert(row: dict) -> None:
+    rows = _load_watch_journal()
+    slate = _paris_slate_day()
+    prise = float(row["pinnacle"]) if row.get("pinnacle") is not None else None
+    over = float(row["pinnacle_over"]) if row.get("pinnacle_over") is not None else None
+    cote = row.get("cote_min_gsax") or row.get("cote_min")
+    for item in rows:
+        same_line = item.get("Line") == f"{float(row['line']):g}"
+        if item.get("Slate") == slate and str(item.get("ID_Match")) == str(row["game_id"]) and same_line:
+            item["Date"] = _paris_now().strftime("%Y-%m-%d %H:%M")
+            item["Goalies"] = row.get("goalies") or ""
+            item["Pinnacle"] = f"{prise:.3f}" if prise is not None else ""
+            item["Cote_Min"] = f"{float(cote):.3f}" if cote else ""
+            if prise is not None:
+                item["Close"] = f"{prise:.3f}"
+            if over is not None:
+                item["Close_Over"] = f"{over:.3f}"
+            item["Close_At"] = _paris_now().strftime("%Y-%m-%d %H:%M")
+            item["CLV"] = _fmt_pct(_clv_pct(prise, prise))
+            item["CLEV"] = _fmt_pct(_clev_pct(prise, prise, over))
+            break
+    _save_watch_journal(rows)
+
+
+def _goalie_sig(goalies: str | None) -> str:
+    parts = [p.strip() for p in str(goalies or "").split("/")]
+    if len(parts) != 2:
+        return ""
+    return f"{_goalie_key(parts[0])}/{_goalie_key(parts[1])}"
+
+
+def _journal_row(game_id, line) -> dict | None:
+    slate = _paris_slate_day()
+    want = f"{slate}|{game_id}|{float(line):g}"
+    for row in _load_watch_journal():
+        if f"{row.get('Slate')}|{row.get('ID_Match')}|{row.get('Line')}" == want:
+            return row
+    return None
+
+
+def _line_blocked(row: dict) -> bool:
+    journal = _journal_row(row["game_id"], row["line"])
+    if not journal:
+        return False
+    void_key = _watch_key("watchvoid", row) + "|" + _goalie_sig(journal.get("Goalies"))
+    rearm_key = _watch_key("watchrearm", row) + "|" + _goalie_sig(row.get("goalies"))
+    return deja_alerte(void_key) and not deja_alerte(rearm_key)
+
+
+def _review_alerted_goalies(upcoming: list[dict], priced: list[dict], dry_run: bool) -> None:
+    """Si un gardien confirmé change après alerte, bloquer la ligne et prévenir une fois."""
+    now = datetime.now(timezone.utc)
+    by_game = {str(g["game_id"]): g for g in upcoming}
+    priced_by = {(str(r["game_id"]), float(r["line"])): r for r in priced}
+    for journal in _load_watch_journal():
+        if journal.get("Slate") != _paris_slate_day():
+            continue
+        start = _parse_utc(journal.get("Start"))
+        if not start or start <= now:
+            continue
+        game = by_game.get(str(journal.get("ID_Match")))
+        if not game:
+            continue
+        line = float(journal["Line"])
+        probe = {"game_id": journal["ID_Match"], "line": line, "away": journal.get("Away"), "home": journal.get("Home")}
+        ok, g_away, g_home, note = dfo_both_confirmed(game)
+        current = f"{g_away or '?'} / {g_home or '?'}"
+        changed = (not ok) or _goalie_sig(current) != _goalie_sig(journal.get("Goalies"))
+        void_key = _watch_key("watchvoid", probe) + "|" + _goalie_sig(journal.get("Goalies"))
+        if changed:
+            if deja_alerte(void_key):
+                continue
+            msg = (
+                f"Script Unders — alerte annulée, ne plus jouer\n"
+                f"{journal.get('Away')}@{journal.get('Home')} U{line:g}\n"
+                f"Gardiens de l'alerte : {journal.get('Goalies')}\n"
+                f"Maintenant : {current if ok else note}\n"
+                f"Attendre une nouvelle confirmation et un nouveau calcul de cote."
+            )
+            if dry_run:
+                _log("DRY-RUN Telegram:\n" + msg)
+                continue
+            if not envoyer_telegram(msg):
+                _log(f"Telegram non envoyé, nouvel essai plus tard : {void_key}")
+                continue
+            enregistrer_alerte(void_key)
+            _log(f"Telegram envoyé : {void_key}")
+            continue
+        if not deja_alerte(void_key):
+            continue
+        fresh = priced_by.get((str(journal.get("ID_Match")), line))
+        if not fresh or not fresh.get("playable"):
+            continue
+        rearm_key = _watch_key("watchrearm", probe) + "|" + _goalie_sig(fresh.get("goalies"))
+        if deja_alerte(rearm_key):
+            continue
+        fresh = dict(fresh)
+        fresh["goalies"] = current
+        _send_watch_alert(fresh, dry_run, prealert=False, key_override=rearm_key, rearm=True)
+
+
+def _send_watch_alert(
+    row: dict,
+    dry_run: bool,
+    prealert: bool,
+    key_override: str | None = None,
+    rearm: bool = False,
+) -> None:
+    key = key_override or _watch_key("prewatch" if prealert else "watch", row)
     if deja_alerte(key):
         _log(f"Déjà signalé : {key}")
+        return
+    if not prealert and not rearm and _line_blocked(row):
+        _log(f"Ligne bloquée après changement de gardien : {key}")
         return
     cote = row.get("cote_min_gsax") or row.get("cote_min")
     pin = row.get("pinnacle")
@@ -1756,12 +1867,18 @@ def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
             f"Attendre la confirmation des deux gardiens."
         )
     else:
+        titre = "Script Unders — nouvelle ligne jouable" if rearm else "Script Unders — ligne jouable"
         msg = (
-            f"Script Unders — ligne jouable\n"
+            f"{titre}\n"
             f"{row['away']}@{row['home']} U{row['line']:g}\n"
             f"Côte min {cote:.3f} | Pinnacle {pin:.3f}\n"
             f"Gardiens Confirmed : {row.get('goalies')}"
         )
+        start = _parse_utc(row.get("start_utc"))
+        if start:
+            minutes_left = (start - datetime.now(timezone.utc)).total_seconds() / 60.0
+            if 0 < minutes_left < URGENT_MINUTES:
+                msg += f"\nurgent, moins de {URGENT_MINUTES} minutes"
     if row.get("rotowire_note"):
         msg += "\n" + row["rotowire_note"]
     if dry_run:
@@ -1772,7 +1889,10 @@ def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
         return
     enregistrer_alerte(key)
     if not prealert:
-        _record_watch_alert(row)
+        if rearm:
+            _update_watch_alert(row)
+        else:
+            _record_watch_alert(row)
     _log(f"Telegram envoyé : {key}")
 
 
@@ -1993,28 +2113,35 @@ def maybe_morning_recap(dry_run: bool) -> None:
         return
     season = refresh_season_cache(full=False)
     finished = {str(g["game_id"]): g for g in merge_finished(load_db_games(), season) if g.get("total") is not None}
-    lines = [f"Script Unders — bilan du {slate}", ""]
+    lines = [
+        f"Script Unders — bilan du {slate}",
+        "",
+        "Heure  Match      Ligne  Gardiens                 Prise  Clôture  CLV     CLEV    Résultat",
+    ]
     wins = 0
     settled = 0
     pending = 0
     for row in rows:
         game = finished.get(str(row.get("ID_Match")))
-        label = f"{row.get('Away')}@{row.get('Home')} U{row.get('Line')}"
+        heure = str(row.get("Date") or "")[-5:] or "--:--"
+        match = f"{row.get('Away')}@{row.get('Home')}"
+        goalies = str(row.get("Goalies") or "?")
         cote = row.get("Pinnacle") or "n/a"
         close = row.get("Close") if row.get("Close") not in (None, "") else "n/a"
         clv = f"{row.get('CLV')}%" if row.get("CLV") not in (None, "") else "n/a"
         clev = f"{row.get('CLEV')}%" if row.get("CLEV") not in (None, "") else "n/a"
-        detail = f"cote {cote} · clôture {close} · CLV {clv} · CLEV {clev}"
         if not game:
             pending += 1
-            lines.append(f"{label} : pas encore terminé · {detail}")
-            continue
-        total = int(game["total"])
-        win = total < float(row["Line"])
-        settled += 1
-        wins += int(win)
+            result = "en cours"
+        else:
+            total = int(game["total"])
+            win = total < float(row["Line"])
+            settled += 1
+            wins += int(win)
+            result = f"{'gagné' if win else 'perdu'} ({total})"
         lines.append(
-            f"{label} : {'gagné' if win else 'perdu'} (total {total}) · {detail}"
+            f"{heure:<5}  {match:<9}  U{row.get('Line'):<4}  {goalies:<23}  "
+            f"{cote:>5}  {close:>7}  {clv:>6}  {clev:>6}  {result}"
         )
     if pending and now.hour < 12:
         _log(f"Bilan matin {slate} : {pending} match(s) encore en cours")
@@ -2101,6 +2228,7 @@ def watch_once(dry_run: bool) -> bool:
         attach_pinnacle(priced, force=force_pin)
     playable = [r for r in results if r.get("playable")]
     _log(f"Lignes jouables après Confirmed : {len(playable)}")
+    _review_alerted_goalies(upcoming, results, dry_run)
     for r in playable:
         _send_watch_alert(r, dry_run, prealert=False)
 
