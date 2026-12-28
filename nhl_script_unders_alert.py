@@ -99,10 +99,12 @@ MORNING_RECAP = os.environ.get("NHL_SCRIPT_MORNING_RECAP", "true").strip().lower
 )
 MORNING_RECAP_HOUR = int(os.environ.get("NHL_SCRIPT_MORNING_RECAP_HOUR", "10"))
 CLOSE_FORCE_MIN = int(os.environ.get("NHL_SCRIPT_CLOSE_FORCE_MIN", "15"))
+CLOSE_FAST_MINUTES = float(os.environ.get("NHL_SCRIPT_CLOSE_FAST_MINUTES", "1"))
 WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock"))
 WATCH_JOURNAL = Path(os.environ.get("NHL_SCRIPT_WATCH_JOURNAL", "journal_script_unders_watch.csv"))
 WATCH_RECAP_STATE = Path(os.environ.get("NHL_SCRIPT_WATCH_RECAP_STATE", "nhl_script_watch_recap.json"))
 _NEXT_FAST_POLL = False
+_NEXT_CLOSE_POLL = False
 _PIN_BOARD_CACHE: dict = {"at": 0.0, "board": []}
 _LAST_CONFIRMED_IDS: set[str] = set()
 _PIN_TEMP_NOTES = {
@@ -1646,8 +1648,24 @@ def _needs_fast_poll(upcoming: list[dict]) -> bool:
     return False
 
 
+def _needs_close_poll() -> bool:
+    """Vrai si une alerte jouable concerne un match qui commence dans la fenêtre de clôture."""
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(minutes=max(1, CLOSE_FORCE_MIN))
+    for row in _load_watch_journal():
+        start = _parse_utc(row.get("Start"))
+        if start and now < start <= horizon:
+            return True
+    return False
+
+
 def _watch_wait_seconds(elapsed: float) -> float:
-    minutes = WATCH_FAST_MINUTES if _NEXT_FAST_POLL else WATCH_MINUTES
+    if _NEXT_CLOSE_POLL:
+        minutes = CLOSE_FAST_MINUTES
+    elif _NEXT_FAST_POLL:
+        minutes = WATCH_FAST_MINUTES
+    else:
+        minutes = WATCH_MINUTES
     return max(5.0, minutes * 60 - elapsed)
 
 
@@ -2020,9 +2038,11 @@ def maybe_morning_recap(dry_run: bool) -> None:
 
 def watch_once(dry_run: bool) -> bool:
     """Un passage : pré-alerte si la cote est bonne, alerte seulement si Confirmed."""
-    global _NEXT_FAST_POLL, _LAST_CONFIRMED_IDS
+    global _NEXT_FAST_POLL, _NEXT_CLOSE_POLL, _LAST_CONFIRMED_IDS
     fast_pass = _NEXT_FAST_POLL
+    close_pass = _NEXT_CLOSE_POLL
     _NEXT_FAST_POLL = False
+    _NEXT_CLOSE_POLL = False
     _clear_goalie_caches()
     season = refresh_season_cache(full=False)
     finished = merge_finished(load_db_games(), season)
@@ -2034,10 +2054,11 @@ def watch_once(dry_run: bool) -> bool:
     save_priors_live(live)
     upcoming = fetch_upcoming(JOURS_AVANCE, tonight_only=True)
     if not (_SCORE_FETCH_FAILED and not upcoming):
-        refresh_watch_closes(force=False)
+        refresh_watch_closes(force=close_pass or _needs_close_poll())
     if _SCORE_FETCH_FAILED and not upcoming:
         _log("Scores NHL indisponibles — surveillance conservée, nouvel essai")
         _NEXT_FAST_POLL = fast_pass
+        _NEXT_CLOSE_POLL = close_pass or _needs_close_poll()
         return True
     if _SCORE_FETCH_FAILED:
         _log("Scores NHL incomplets — passage sur les matchs déjà récupérés")
@@ -2057,6 +2078,7 @@ def watch_once(dry_run: bool) -> bool:
     _log(f"Surveillance : {len(upcoming)} match(s) ce soir")
     if not upcoming:
         _log("Aucun match à venir dans la fenêtre de ce soir")
+        _NEXT_CLOSE_POLL = _needs_close_poll()
         return False
     confirmed_ids: set[str] = set()
     pending_games = []
@@ -2089,10 +2111,17 @@ def watch_once(dry_run: bool) -> bool:
             _send_watch_alert(r, dry_run, prealert=True)
         _cancel_stale_prealerts(priced, dry_run)
 
-    refresh_watch_closes(force=False)
+    close_poll = _needs_close_poll()
+    refresh_watch_closes(force=close_poll)
     _LAST_CONFIRMED_IDS = confirmed_ids
     _NEXT_FAST_POLL = _needs_fast_poll(upcoming)
-    if _NEXT_FAST_POLL:
+    _NEXT_CLOSE_POLL = close_poll
+    if _NEXT_CLOSE_POLL:
+        _log(
+            f"Clôture rapide : alerte encore avant match dans les {CLOSE_FORCE_MIN} min, "
+            f"prochain passage dans {CLOSE_FAST_MINUTES:g} min"
+        )
+    elif _NEXT_FAST_POLL:
         _log(
             f"Contrôle rapide : gardien non confirmé dans les {WATCH_FAST_BEFORE} min, "
             f"prochain passage dans {WATCH_FAST_MINUTES:g} min"
