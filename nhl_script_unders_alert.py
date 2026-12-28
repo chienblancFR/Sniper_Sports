@@ -158,7 +158,7 @@ def cote_min_requise(p_match: float, edge: float = EDGE_MIN) -> float | None:
     return 1.0 / denom
 
 
-def fetch_score_day(day: date) -> list[dict]:
+def fetch_score_day(day: date) -> list[dict] | None:
     url = f"https://api-web.nhle.com/v1/score/{day.isoformat()}"
     try:
         r = requests.get(url, headers=HEADERS, timeout=20)
@@ -166,7 +166,7 @@ def fetch_score_day(day: date) -> list[dict]:
         data = r.json()
     except Exception as e:
         _log(f"fetch score {day}: {e}")
-        return []
+        return None
     out = []
     for g in data.get("games") or []:
         home = (g.get("homeTeam") or {}).get("abbrev")
@@ -214,7 +214,10 @@ def refresh_season_cache(full: bool = False) -> list[dict]:
     added = 0
     day = start
     while day <= today:
-        for g in fetch_score_day(day):
+        rows = fetch_score_day(day)
+        if rows is None:
+            continue
+        for g in rows:
             prev = by.get(g["game_id"])
             if g["total"] is not None and (prev is None or prev.get("total") is None):
                 added += 1
@@ -437,13 +440,22 @@ def _watch_window_open() -> bool:
     return hour >= 16 or hour < 6
 
 
+_SCORE_FETCH_FAILED = False
+
+
 def fetch_upcoming(jours: int, tonight_only: bool) -> list[dict]:
+    global _SCORE_FETCH_FAILED
+    _SCORE_FETCH_FAILED = False
     today = datetime.now(timezone.utc).date()
     out: list[dict] = []
     # La veille UTC reste nécessaire après minuit, quand la soirée NHL est encore en cours.
     start_day = today - timedelta(days=1)
     for i in range(jours + 2):
-        for g in fetch_score_day(start_day + timedelta(days=i)):
+        rows = fetch_score_day(start_day + timedelta(days=i))
+        if rows is None:
+            _SCORE_FETCH_FAILED = True
+            continue
+        for g in rows:
             if g.get("total") is not None:
                 continue
             if (g.get("state") or "").upper() in FINAUX:
@@ -1694,6 +1706,26 @@ def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
     _log(f"Telegram envoyé : {key}")
 
 
+def _cancel_started_prealerts(games: list[dict], dry_run: bool) -> None:
+    """Annule une pré-alerte si le match a commencé sans alerte jouable."""
+    if not PREALERT or not PREALERT_CANCEL:
+        return
+    for game in games:
+        for line in LINES:
+            row = {
+                "game_id": game["game_id"],
+                "away": game["away"],
+                "home": game["home"],
+                "line": line,
+                "pinnacle": None,
+                "cote_min": None,
+                "cote_min_gsax": None,
+                "pinnacle_note": "match commencé",
+                "playable": False,
+            }
+            _cancel_stale_prealerts([row], dry_run)
+
+
 def _cancel_stale_prealerts(rows: list[dict], dry_run: bool) -> None:
     if not PREALERT or not PREALERT_CANCEL:
         return
@@ -1820,9 +1852,28 @@ def watch_once(dry_run: bool) -> bool:
     update_priors_from_games(live, finished)
     save_priors_live(live)
     upcoming = fetch_upcoming(JOURS_AVANCE, tonight_only=True)
+    if _SCORE_FETCH_FAILED and not upcoming:
+        _log("Scores NHL indisponibles — surveillance conservée, nouvel essai")
+        _NEXT_FAST_POLL = fast_pass
+        return True
+    if _SCORE_FETCH_FAILED:
+        _log("Scores NHL incomplets — passage sur les matchs déjà récupérés")
+    now = datetime.now(timezone.utc)
+    started = []
+    pending_start = []
+    for game in upcoming:
+        start = _parse_utc(game.get("start_utc"))
+        if start and start <= now:
+            started.append(game)
+        else:
+            pending_start.append(game)
+    if started:
+        _log(f"Matchs déjà commencés, plus d'alerte : {len(started)}")
+        _cancel_started_prealerts(started, dry_run)
+    upcoming = pending_start
     _log(f"Surveillance : {len(upcoming)} match(s) ce soir")
     if not upcoming:
-        _log("Aucun match dans la fenêtre de ce soir")
+        _log("Aucun match à venir dans la fenêtre de ce soir")
         return False
     confirmed_ids: set[str] = set()
     pending_games = []
