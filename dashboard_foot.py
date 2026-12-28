@@ -562,6 +562,12 @@ elif section == "🧪 Analyse stratégie":
     df_strat = filtre_marche_sidebar(df_strat, key="foot_strat_marche")
     st.header("🧪 Analyse stratégie — CLV, résultats réels, variance")
     afficher_onglet_strategie(df_strat, "foot", unite="U")
+    from bilan_foot_modele import afficher_bilan
+    from foot_suivi_clv import charger_snapshots
+    afficher_bilan(
+        df_strat,
+        charger_snapshots(URL_SNAPSHOTS, _candidats_fichiers("snapshots_foot.csv")),
+    )
 
 elif section == "🔬 Back-test Historique":
     if statut_bt == "missing":
