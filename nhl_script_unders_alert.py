@@ -37,6 +37,7 @@ from pathlib import Path
 import requests
 
 from config_env import load_project_env
+from odds_devig import proba_no_vig_shin_2way
 
 load_project_env("nhl")
 
@@ -97,6 +98,7 @@ MORNING_RECAP = os.environ.get("NHL_SCRIPT_MORNING_RECAP", "true").strip().lower
     "1", "true", "yes", "oui",
 )
 MORNING_RECAP_HOUR = int(os.environ.get("NHL_SCRIPT_MORNING_RECAP_HOUR", "10"))
+CLOSE_FORCE_MIN = int(os.environ.get("NHL_SCRIPT_CLOSE_FORCE_MIN", "15"))
 WATCH_LOCK = Path(os.environ.get("NHL_SCRIPT_WATCH_LOCK", "nhl_script_watch.lock"))
 WATCH_JOURNAL = Path(os.environ.get("NHL_SCRIPT_WATCH_JOURNAL", "journal_script_unders_watch.csv"))
 WATCH_RECAP_STATE = Path(os.environ.get("NHL_SCRIPT_WATCH_RECAP_STATE", "nhl_script_watch_recap.json"))
@@ -858,19 +860,31 @@ def _parse_utc(value: str | None) -> datetime | None:
     return st
 
 
-def _unders_from_markets(markets: list | None) -> dict[float, float]:
-    out: dict[float, float] = {}
+def _sides_from_markets(markets: list | None) -> tuple[dict[float, float], dict[float, float]]:
+    unders: dict[float, float] = {}
+    overs: dict[float, float] = {}
     for market in markets or []:
         if market.get("key") not in ("totals", "alternate_totals"):
             continue
         for outcome in market.get("outcomes") or []:
-            if str(outcome.get("name") or "").lower() != "under":
+            name = str(outcome.get("name") or "").lower()
+            if name not in ("under", "over"):
                 continue
             try:
-                out[float(outcome["point"])] = float(outcome["price"])
+                point = float(outcome["point"])
+                price = float(outcome["price"])
             except (KeyError, TypeError, ValueError):
                 continue
-    return out
+            if name == "under":
+                unders[point] = price
+            else:
+                overs[point] = price
+    return unders, overs
+
+
+def _unders_from_markets(markets: list | None) -> dict[float, float]:
+    unders, _overs = _sides_from_markets(markets)
+    return unders
 
 
 def _pinnacle_book(event: dict) -> dict | None:
@@ -941,6 +955,7 @@ def fetch_pinnacle_board(force: bool = True) -> list[dict]:
     board = []
     for ev in response.json() or []:
         pin = _pinnacle_book(ev)
+        unders, overs = _sides_from_markets(pin.get("markets") if pin else [])
         board.append(
             {
                 "id": ev.get("id"),
@@ -948,7 +963,8 @@ def fetch_pinnacle_board(force: bool = True) -> list[dict]:
                 "home": ev.get("home_team") or "",
                 "commence": ev.get("commence_time") or "",
                 "pinnacle": bool(pin),
-                "unders": _unders_from_markets(pin.get("markets") if pin else []),
+                "unders": unders,
+                "overs": overs,
                 "alts_loaded": False,
             }
         )
@@ -1001,7 +1017,9 @@ def load_pinnacle_alternates(ev: dict) -> None:
         _log(f"Pinnacle alternates absents {ev.get('away')}@{ev.get('home')}")
         ev["alts_loaded"] = True
         return
-    ev["unders"].update(_unders_from_markets(pin.get("markets")))
+    unders, overs = _sides_from_markets(pin.get("markets"))
+    ev["unders"].update(unders)
+    ev.setdefault("overs", {}).update(overs)
     ev["alts_loaded"] = True
 
 
@@ -1634,40 +1652,70 @@ def _watch_key(kind: str, row: dict) -> str:
     return f"{kind}|{_paris_slate_day()}|{row['game_id']}|{float(row['line']):g}"
 
 
+WATCH_JOURNAL_FIELDS = [
+    "Slate", "Date", "ID_Match", "Start", "Home", "Away", "Line",
+    "Pinnacle", "Cote_Min", "Goalies",
+    "Close", "Close_Over", "Close_At", "CLV", "CLEV",
+]
+
+
+def _clv_pct(prise: float | None, close: float | None) -> float | None:
+    if not prise or not close:
+        return None
+    return (float(prise) / float(close) - 1.0) * 100.0
+
+
+def _clev_pct(prise: float | None, close_under: float | None, close_over: float | None) -> float | None:
+    if not prise or not close_under or not close_over:
+        return None
+    _p_over, p_under = proba_no_vig_shin_2way(float(close_over), float(close_under))
+    if p_under is None:
+        return None
+    return (float(prise) * float(p_under) - 1.0) * 100.0
+
+
+def _fmt_pct(value: float | None) -> str:
+    return "" if value is None else f"{value:.2f}"
+
+
+def _save_watch_journal(rows: list[dict]) -> None:
+    with WATCH_JOURNAL.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=WATCH_JOURNAL_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in WATCH_JOURNAL_FIELDS})
+
+
 def _record_watch_alert(row: dict) -> None:
-    path = WATCH_JOURNAL
-    fields = [
-        "Slate", "Date", "ID_Match", "Start", "Home", "Away", "Line",
-        "Pinnacle", "Cote_Min", "Goalies",
-    ]
     key = f"{_paris_slate_day()}|{row['game_id']}|{float(row['line']):g}"
     existing = set()
-    if path.is_file():
-        with path.open(encoding="utf-8", newline="") as f:
-            for item in csv.DictReader(f):
-                existing.add(f"{item.get('Slate')}|{item.get('ID_Match')}|{item.get('Line')}")
+    rows = _load_watch_journal()
+    for item in rows:
+        existing.add(f"{item.get('Slate')}|{item.get('ID_Match')}|{item.get('Line')}")
     if key in existing:
         return
-    write_header = not path.is_file()
-    with path.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
-        if write_header:
-            writer.writeheader()
-        cote = row.get("cote_min_gsax") or row.get("cote_min")
-        writer.writerow(
-            {
-                "Slate": _paris_slate_day(),
-                "Date": _paris_now().strftime("%Y-%m-%d %H:%M"),
-                "ID_Match": row["game_id"],
-                "Start": row.get("start_utc") or "",
-                "Home": row["home"],
-                "Away": row["away"],
-                "Line": f"{float(row['line']):g}",
-                "Pinnacle": f"{float(row['pinnacle']):.3f}" if row.get("pinnacle") is not None else "",
-                "Cote_Min": f"{float(cote):.3f}" if cote else "",
-                "Goalies": row.get("goalies") or "",
-            }
-        )
+    cote = row.get("cote_min_gsax") or row.get("cote_min")
+    prise = float(row["pinnacle"]) if row.get("pinnacle") is not None else None
+    rows.append(
+        {
+            "Slate": _paris_slate_day(),
+            "Date": _paris_now().strftime("%Y-%m-%d %H:%M"),
+            "ID_Match": row["game_id"],
+            "Start": row.get("start_utc") or "",
+            "Home": row["home"],
+            "Away": row["away"],
+            "Line": f"{float(row['line']):g}",
+            "Pinnacle": f"{prise:.3f}" if prise is not None else "",
+            "Cote_Min": f"{float(cote):.3f}" if cote else "",
+            "Goalies": row.get("goalies") or "",
+            "Close": "",
+            "Close_Over": "",
+            "Close_At": "",
+            "CLV": "",
+            "CLEV": "",
+        }
+    )
+    _save_watch_journal(rows)
 
 
 def _send_watch_alert(row: dict, dry_run: bool, prealert: bool) -> None:
@@ -1768,6 +1816,119 @@ def _load_watch_journal() -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def refresh_watch_closes(force: bool = False) -> None:
+    """Met à jour la dernière cote Pinnacle avant le coup d'envoi, puis CLV et CLEV."""
+    rows = _load_watch_journal()
+    if not rows:
+        return
+    now = datetime.now(timezone.utc)
+    open_rows = []
+    for row in rows:
+        start = _parse_utc(row.get("Start"))
+        if start and start > now:
+            open_rows.append(row)
+    if not open_rows:
+        if rows and any(key not in rows[0] for key in ("Close", "CLV", "CLEV")):
+            _save_watch_journal(rows)
+        return
+    soon = any(
+        (_parse_utc(row.get("Start")) - now).total_seconds() <= CLOSE_FORCE_MIN * 60
+        for row in open_rows
+        if _parse_utc(row.get("Start"))
+    )
+    board = fetch_pinnacle_board(force=force or soon)
+    if not board:
+        return
+    changed = False
+    for row in open_rows:
+        game = {
+            "away": row.get("Away"),
+            "home": row.get("Home"),
+            "start_utc": row.get("Start"),
+        }
+        hit = next((ev for ev in board if _event_matches(ev, game)), None)
+        if not hit:
+            continue
+        load_pinnacle_alternates(hit)
+        try:
+            line = float(row["Line"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        close = (hit.get("unders") or {}).get(line)
+        close_over = (hit.get("overs") or {}).get(line)
+        if close is None:
+            continue
+        row["Close"] = f"{float(close):.3f}"
+        row["Close_Over"] = f"{float(close_over):.3f}" if close_over is not None else ""
+        row["Close_At"] = _paris_now().strftime("%Y-%m-%d %H:%M")
+        try:
+            prise = float(row["Pinnacle"])
+        except (KeyError, TypeError, ValueError):
+            prise = None
+        row["CLV"] = _fmt_pct(_clv_pct(prise, close))
+        row["CLEV"] = _fmt_pct(_clev_pct(prise, close, close_over))
+        changed = True
+    if changed or any(key not in (rows[0] or {}) for key in ("Close", "CLV", "CLEV")):
+        _save_watch_journal(rows)
+        _log(f"Clôture Pinnacle mise à jour pour {len(open_rows)} alerte(s) encore avant match")
+
+
+def _mean_ic(values: list[float]) -> dict:
+    n = len(values)
+    if n == 0:
+        return {"n": 0, "moy": None, "bas": None, "haut": None}
+    moy = sum(values) / n
+    if n < 2:
+        return {"n": n, "moy": moy, "bas": None, "haut": None}
+    var = sum((x - moy) ** 2 for x in values) / (n - 1)
+    se = (var ** 0.5) / (n ** 0.5)
+    return {"n": n, "moy": moy, "bas": moy - 1.96 * se, "haut": moy + 1.96 * se}
+
+
+def _fmt_ic(stat: dict, unite: str = "%") -> str:
+    if not stat or stat.get("moy") is None:
+        return "n/a"
+    if stat.get("bas") is None:
+        return f"{stat['moy']:+.2f} {unite} (n={stat['n']}, intervalle dès 2 paris)"
+    return (
+        f"{stat['moy']:+.2f} {unite} "
+        f"[{stat['bas']:+.2f} ; {stat['haut']:+.2f}] n={stat['n']}"
+    )
+
+
+def _cumulative_watch_stats(finished: dict) -> list[str]:
+    """ROI et CLV cumulés, avec intervalle de confiance 95 %."""
+    pnls: list[float] = []
+    clvs: list[float] = []
+    clevs: list[float] = []
+    for row in _load_watch_journal():
+        game = finished.get(str(row.get("ID_Match")))
+        if not game:
+            continue
+        try:
+            prise = float(row["Pinnacle"])
+            line = float(row["Line"])
+            total = int(game["total"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        pnls.append((prise - 1.0) if total < line else -1.0)
+        try:
+            if row.get("CLV") not in (None, ""):
+                clvs.append(float(row["CLV"]))
+            if row.get("CLEV") not in (None, ""):
+                clevs.append(float(row["CLEV"]))
+        except (TypeError, ValueError):
+            pass
+    roi = _mean_ic([p * 100.0 for p in pnls])
+    return [
+        "Cumul des alertes réglées",
+        f"ROI {_fmt_ic(roi)}",
+        f"CLV {_fmt_ic(_mean_ic(clvs))}",
+        f"CLEV {_fmt_ic(_mean_ic(clevs))}",
+        "L'intervalle à 95 % indique si l'écart à 0 peut encore venir du hasard.",
+    ]
+
+
 def _load_recap_state() -> dict:
     if not WATCH_RECAP_STATE.is_file():
         return {}
@@ -1807,16 +1968,20 @@ def maybe_morning_recap(dry_run: bool) -> None:
         game = finished.get(str(row.get("ID_Match")))
         label = f"{row.get('Away')}@{row.get('Home')} U{row.get('Line')}"
         cote = row.get("Pinnacle") or "n/a"
+        close = row.get("Close") or "n/a"
+        clv = f"{row.get('CLV')}%" if row.get("CLV") else "n/a"
+        clev = f"{row.get('CLEV')}%" if row.get("CLEV") else "n/a"
+        detail = f"cote {cote} · clôture {close} · CLV {clv} · CLEV {clev}"
         if not game:
             pending += 1
-            lines.append(f"{label} : pas encore terminé · cote {cote}")
+            lines.append(f"{label} : pas encore terminé · {detail}")
             continue
         total = int(game["total"])
         win = total < float(row["Line"])
         settled += 1
         wins += int(win)
         lines.append(
-            f"{label} : {'gagné' if win else 'perdu'} (total {total}) · cote {cote}"
+            f"{label} : {'gagné' if win else 'perdu'} (total {total}) · {detail}"
         )
     if pending and now.hour < 12:
         _log(f"Bilan matin {slate} : {pending} match(s) encore en cours")
@@ -1825,6 +1990,7 @@ def maybe_morning_recap(dry_run: bool) -> None:
         lines.extend(["", f"{wins}/{settled} gagnée(s)."])
     if pending:
         lines.append(f"{pending} ligne(s) sans score final.")
+    lines.extend(["", *_cumulative_watch_stats(finished)])
     msg = "\n".join(lines)
     if dry_run:
         _log("DRY-RUN Telegram:\n" + msg)
@@ -1852,6 +2018,8 @@ def watch_once(dry_run: bool) -> bool:
     update_priors_from_games(live, finished)
     save_priors_live(live)
     upcoming = fetch_upcoming(JOURS_AVANCE, tonight_only=True)
+    if not (_SCORE_FETCH_FAILED and not upcoming):
+        refresh_watch_closes(force=False)
     if _SCORE_FETCH_FAILED and not upcoming:
         _log("Scores NHL indisponibles — surveillance conservée, nouvel essai")
         _NEXT_FAST_POLL = fast_pass
@@ -1906,6 +2074,7 @@ def watch_once(dry_run: bool) -> bool:
             _send_watch_alert(r, dry_run, prealert=True)
         _cancel_stale_prealerts(priced, dry_run)
 
+    refresh_watch_closes(force=False)
     _LAST_CONFIRMED_IDS = confirmed_ids
     _NEXT_FAST_POLL = _needs_fast_poll(upcoming)
     if _NEXT_FAST_POLL:
