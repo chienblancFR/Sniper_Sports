@@ -1,4 +1,7 @@
-"""Sniper NBA — bot value bets moneyline/spread/total (paper trading).
+"""Sniper NBA — bot value bets handicap asiatique / total (paper trading).
+
+Le moneyline est abandonné : redondant avec l'handicap asiatique. La proba
+de victoire reste calculée en interne (loi de marge), sans devenir un pari.
 
 Ce module contient :
 
@@ -24,11 +27,11 @@ Ce module contient :
 
 Intégration Odds API (basketball_nba, Pinnacle) + dévigorage Shin 2-way
 (`odds_devig.py`) + shrink modèle↔marché, edge/Kelly fractionnel + cap %
-bankroll, journal CSV + alertes Telegram (paper trading `NBA_DRY_RUN`), et
-boucle live `run_sniper_nba()` — voir sections 7 à 9 ci-dessous (mirroring
-`nhl_sniper_omega.py`, simplifié : pas de line-movement/steam, pas de Kelly
-dynamique BSS/CLV). Gate lineups / proxy absences stars via ESPN (live only ;
-pas de parité backtest historique — limite documentée).
+bankroll, line-movement/steam Pinnacle, Kalshi en lecture seule, journal CSV
++ alertes Telegram (paper trading `NBA_DRY_RUN`), et boucle live
+`run_sniper_nba()`. Gate lineups live only. Proxy absences v2 live only
+(pas d'archives PIT injuries) — scoring/pace, sigma, Platt et edge no-vig
+sont partagés avec `backtest_nba.py`.
 """
 import copy
 import csv
@@ -42,6 +45,7 @@ import sys
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 
@@ -125,7 +129,19 @@ except ImportError as _nba_imp_err:
 
 import nba_params
 from config_env import load_project_env
+from nba_fiche import construire_fiche_nba
+from nba_sim import numpy_disponible, simuler_match_nba
 from odds_devig import proba_no_vig_shin_2way
+from skips_journal import (
+    actualiser_clv as skips_actualiser_clv,
+    chemin_skips,
+    enregistrer_skip,
+    marquer_pris as skips_marquer_pris,
+    publier_skips,
+    regler_skips,
+    skips_actif,
+    skips_edge_min_pct,
+)
 
 load_project_env("nba")
 
@@ -196,8 +212,12 @@ NBA_ABSENCES_ACTIF = _env_bool("NBA_ABSENCES_ACTIF", True)
 NBA_STAR_MIN_MPG = float(os.environ.get("NBA_STAR_MIN_MPG", "20"))
 # Niveau « remplaçant » PPG : surplus = max(0, PPG − replacement).
 NBA_STAR_REPLACEMENT_PPG = float(os.environ.get("NBA_STAR_REPLACEMENT_PPG", "8.0"))
-# Multiplicateur global du proxy (1.0 = impact brut minutes/48 × surplus).
-NBA_STAR_IMPACT_SCALE = float(os.environ.get("NBA_STAR_IMPACT_SCALE", "1.0"))
+# Multiplicateur global du proxy v2 (0.35 ≈ 1/3 de l'ancien impact brut).
+NBA_STAR_IMPACT_SCALE = float(os.environ.get("NBA_STAR_IMPACT_SCALE", "0.35"))
+# Part de l'impact reportée sur l'adversaire (0.70 → le total ne baisse que de 0.30×impact).
+NBA_ABSENCE_OPP_SHARE = float(os.environ.get("NBA_ABSENCE_OPP_SHARE", "0.70"))
+# Si |Δ total| dû aux absences dépasse ce seuil (pts), on ne trade pas TOTAL.
+NBA_TOTAL_SKIP_ABS_PTS = float(os.environ.get("NBA_TOTAL_SKIP_ABS_PTS", "3.0"))
 # Poids Questionable / Day-To-Day (0 = ignorés, 1 = traités comme Out).
 NBA_ABSENCE_QUESTIONABLE_WEIGHT = float(os.environ.get("NBA_ABSENCE_QUESTIONABLE_WEIGHT", "0.35"))
 # TTL cache disque stats joueurs (jours).
@@ -226,6 +246,10 @@ NBA_BREF_SPS_URL = "https://www.basketball-reference.com/friv/projections.cgi"
 NBA_EDGE_MIN = float(os.environ.get("NBA_EDGE_MIN", "0.03"))
 # Edge min dédié SPREAD (BT : CLV SPREAD pire que ML/TOTAL) — 0 = même seuil que NBA_EDGE_MIN.
 NBA_EDGE_MIN_SPREAD = float(os.environ.get("NBA_EDGE_MIN_SPREAD", "0.05"))
+# Cap : un edge affiché au-dessus est traité comme surconfiance (live 20%+ toxique). 0 = désactivé.
+NBA_EDGE_MAX = float(os.environ.get("NBA_EDGE_MAX", "0.18"))
+# true = edge vs proba no-vig Shin ; false = vs 1/cote (legacy, mélange value + vig).
+NBA_EDGE_NOVIG = _env_bool("NBA_EDGE_NOVIG", True)
 NBA_EDGE_DYNAMIQUE_ACTIF = _env_bool("NBA_EDGE_DYNAMIQUE_ACTIF", True)
 NBA_EDGE_DYNAMIQUE_EXTRA = float(os.environ.get("NBA_EDGE_DYNAMIQUE_EXTRA", "0.02"))
 NBA_EDGE_DYNAMIQUE_GP_PLEIN = float(os.environ.get("NBA_EDGE_DYNAMIQUE_GP_PLEIN", "20"))
@@ -247,10 +271,13 @@ NBA_CLV_POLL_PROCHE_TIP_S = float(os.environ.get("NBA_CLV_POLL_PROCHE_TIP_S", "3
 # État pré-tip pour maj CLV (miroir NHL FUT/PRE → normalisé en PRE).
 ETATS_MATCH_CLV_NBA = frozenset({"PRE"})
 
-# Marchés actifs (ML=moneyline, SPREAD=handicap, TOTAL=total points).
-NBA_MARCHES_ACTIFS = {
-    m.strip().upper() for m in os.environ.get("NBA_MARCHES_ACTIFS", "ML,SPREAD,TOTAL").split(",") if m.strip()
+# Marchés joués : SPREAD = handicap asiatique, TOTAL = over/under.
+# ML est abandonné (redondant avec l'AH) même si l'env le liste encore.
+_NBA_MARCHES_DEMANDES = {
+    m.strip().upper() for m in os.environ.get("NBA_MARCHES_ACTIFS", "SPREAD,TOTAL").split(",") if m.strip()
 }
+NBA_ML_DEMANDE_IGNORE = "ML" in _NBA_MARCHES_DEMANDES
+NBA_MARCHES_ACTIFS = {m for m in _NBA_MARCHES_DEMANDES if m in ("SPREAD", "TOTAL")}
 
 # Kelly fractionnel + cap % bankroll (pattern NHL_KELLY_FRACTION / NHL_MISE_MAX_PCT).
 NBA_KELLY_FRACTION = float(os.environ.get("NBA_KELLY_FRACTION", "0.25"))
@@ -260,19 +287,48 @@ NBA_MISE_MAX_PCT = float(os.environ.get("NBA_MISE_MAX_PCT", "2"))
 # saison, pattern NHL_MODEL_TRUST_MIN/MAX/GP_PLEIN) — le reste du poids va
 # à la probabilité no-vig Pinnacle (Shin 2-way).
 NBA_MARCHE_SHRINK_ACTIF = _env_bool("NBA_MARCHE_SHRINK_ACTIF", True)
-NBA_MODEL_TRUST_MIN = float(os.environ.get("NBA_MODEL_TRUST_MIN", "0.55"))
-NBA_MODEL_TRUST_MAX = float(os.environ.get("NBA_MODEL_TRUST_MAX", "0.80"))
+NBA_MODEL_TRUST_MIN = float(os.environ.get("NBA_MODEL_TRUST_MIN", "0.30"))
+NBA_MODEL_TRUST_MAX = float(os.environ.get("NBA_MODEL_TRUST_MAX", "0.40"))
 NBA_MODEL_TRUST_GP_PLEIN = float(os.environ.get("NBA_MODEL_TRUST_GP_PLEIN", "20"))
+
+# Incertitude : élargit sigma quand GP faible ou absences lourdes (cible sd_diff live ~16-18).
+NBA_SIGMA_UNCERTAINTY_ACTIF = _env_bool("NBA_SIGMA_UNCERTAINTY_ACTIF", True)
+NBA_SIGMA_GP_EXTRA = float(os.environ.get("NBA_SIGMA_GP_EXTRA", "0.18"))
+NBA_SIGMA_ABS_PER_PT = float(os.environ.get("NBA_SIGMA_ABS_PER_PT", "0.012"))
+# Plancher sd_diff (marge) — live résiduel ~17.8 vs modèle ~14. 0 = désactivé.
+NBA_SD_DIFF_MIN = float(os.environ.get("NBA_SD_DIFF_MIN", "16.0"))
+# Recalage scoring / pace sur les N derniers jours PIT (0 = désactivé).
+NBA_SCORING_RECENT_JOURS = int(os.environ.get("NBA_SCORING_RECENT_JOURS", "14"))
+# Calibration Platt par marché (fichier nba_calib_platt.json, fit holdout).
+NBA_CALIB_PLATT_ACTIF = _env_bool("NBA_CALIB_PLATT_ACTIF", True)
+NBA_CALIB_PLATT_FILE = os.environ.get("NBA_CALIB_PLATT_FILE", "nba_calib_platt.json")
+# Line movement Pinnacle (pattern NHL).
+NBA_LINE_MOVE_ACTIF = _env_bool("NBA_LINE_MOVE_ACTIF", True)
+NBA_LINE_MIN_AGE_MIN = float(os.environ.get("NBA_LINE_MIN_AGE_MIN", "45"))
+NBA_LINE_MAX_SNAPSHOTS = int(os.environ.get("NBA_LINE_MAX_SNAPSHOTS", "48"))
+NBA_LINE_STEAM_WARN_PCT = float(os.environ.get("NBA_LINE_STEAM_WARN_PCT", "0.025"))
+NBA_LINE_STEAM_BLOCK_PCT = float(os.environ.get("NBA_LINE_STEAM_BLOCK_PCT", "0.05"))
+NBA_LINE_STEAM_EDGE_EXTRA = float(os.environ.get("NBA_LINE_STEAM_EDGE_EXTRA", "0.015"))
+# Kalshi lecture seule (comparaison, aucun pari).
+NBA_KALSHI_ACTIF = _env_bool("NBA_KALSHI_ACTIF", True)
+NBA_KALSHI_SERIE = os.environ.get("NBA_KALSHI_SERIE", "KXNBAGAME")
+# Watchdog ops (cache PIT, B2B, mu total, Brier/CLV).
+NBA_WATCHDOG_ACTIF = _env_bool("NBA_WATCHDOG_ACTIF", True)
 
 # Paper trading — cette saison, aucune mise réelle (voir règle nba-paper-trading).
 NBA_DRY_RUN = _env_bool("NBA_DRY_RUN", True)
-# true = jusqu'à 1 pari / marché / match (meilleur edge ML, SPREAD, TOTAL) ;
+# true = jusqu'à 1 pari / marché / match (meilleur edge SPREAD, TOTAL) ;
 # false = un seul pari global (max-edge du match).
-NBA_TOUS_CANDIDATS_ACTIF = _env_bool("NBA_TOUS_CANDIDATS_ACTIF", True)
+NBA_TOUS_CANDIDATS_ACTIF = _env_bool("NBA_TOUS_CANDIDATS_ACTIF", False)
 NBA_BANKROLL = float(os.environ.get("NBA_BANKROLL", "1000.0"))
 NBA_ODDS_QUOTA_ALERT = int(os.environ.get("NBA_ODDS_QUOTA_ALERT", "100"))
 # Inclure Odds API `basketball_nba_preseason` — false en saison régulière.
 NBA_ODDS_INCLUDE_PRESEASON = _env_bool("NBA_ODDS_INCLUDE_PRESEASON", False)
+# Fiche projection (score, écart, total) publiée pour le dashboard.
+NBA_FICHE_ACTIF = _env_bool("NBA_FICHE_ACTIF", True)
+# Monte Carlo scores entiers + prolongation. Les probas spread/total live en sortent.
+NBA_SIM_ACTIF = _env_bool("NBA_SIM_ACTIF", True)
+NBA_SIM_N = int(os.environ.get("NBA_SIM_N", "100000"))
 
 PA_DATA_DIR = "/home/chienblanc/data"
 JOURNAL_NOM_NBA = "journal_trading_nba.csv"
@@ -281,6 +337,8 @@ _LOCK_NOM_NBA = "nba_sniper.lock"
 FICHIER_JOURNAL_NBA = (
     os.path.join(PA_DATA_DIR, JOURNAL_NOM_NBA) if os.path.isdir(PA_DATA_DIR) else JOURNAL_NOM_NBA
 )
+SKIPS_NOM_NBA = "journal_skips_nba.csv"
+FICHIER_SKIPS_NBA = chemin_skips(SKIPS_NOM_NBA)
 # Mémoire + lock dans le même dossier que le journal (partagés entre Always-on).
 _DIR_RUNTIME_NBA = PA_DATA_DIR if os.path.isdir(PA_DATA_DIR) else os.path.abspath(".")
 FICHIER_MEMOIRE_NBA = os.path.join(_DIR_RUNTIME_NBA, _MEMOIRE_NOM_NBA)
@@ -296,6 +354,7 @@ JOURNAL_COLONNES_NBA = [
     "Lineups_Confirmes", "Impact_Abs_Ext", "Impact_Abs_Dom", "Absences",
     # OUI = close Pinnacle capturée (live ou historique) — même si = prise (marché plat)
     "CLV_OK",
+    "Mu_Ext_Raw", "Mu_Dom_Raw", "Ligne_Spread", "Ligne_Total", "Move_Pct",
 ]
 
 # Mapping tricode nba.com -> nom complet Odds API (basketball_nba, régions eu/us).
@@ -319,6 +378,18 @@ _odds_quota_state_nba = {"derniere_alerte": None}
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 NBA_DATA_DIR = os.path.join(_PROJECT_ROOT, "data", "nba")
+_schedule_join_miss_nba: set[str] = set()
+_watchdog_ops_last_nba: dict[str, datetime] = {}
+_platt_cache_nba: dict | None = None
+_line_move_logue_nba = False
+FICHIER_ODDS_HISTORY_NBA = os.path.join(NBA_DATA_DIR, "odds_history_nba.json")
+FICHIER_KALSHI_COMPARE_NBA = os.path.join(NBA_DATA_DIR, "kalshi_compare_nba.json")
+PROJECTIONS_NOM_NBA = "projections_nba.json"
+FICHIER_PROJECTIONS_NBA = (
+    os.path.join(PA_DATA_DIR, PROJECTIONS_NOM_NBA)
+    if os.path.isdir(PA_DATA_DIR)
+    else os.path.join(NBA_DATA_DIR, PROJECTIONS_NOM_NBA)
+)
 
 # GAME_ID nba.com : 001 preseason, 002 saison régulière, 003 all-star,
 # 004 playoffs, 005 play-in. Ratings/PIT = régulière uniquement ; le live
@@ -514,8 +585,14 @@ def _fusionner_logs_saison(season_year, force=False):
 
     schedule = fetch_saison_schedule(season_year=season_year, force=force)
     date_utc_par_game = {
-        m["game_id"]: str(m.get("date_utc") or "")[:10] for m in schedule if m.get("game_id")
+        str(m["game_id"]): str(m.get("date_utc") or "")[:10] for m in schedule if m.get("game_id")
     }
+    if not schedule:
+        log_nba(
+            f"⚠️ Schedule saison {season_year} vide — dates boxscore GAME_DATE (Eastern) "
+            "sans réalignement UTC ; flags B2B / walk-forward potentiellement faux.",
+            level="warning",
+        )
 
     adv_par_cle = {(l.get("GAME_ID"), l.get("TEAM_ID")): l for l in advanced}
     ff_par_cle = {(l.get("GAME_ID"), l.get("TEAM_ID")): l for l in four_factors}
@@ -536,7 +613,11 @@ def _fusionner_logs_saison(season_year, force=False):
         ff = ff_par_cle.get((game_id, team_id), {})
         matchup = ligne.get("MATCHUP") or ""
         date_boxscore = (ligne.get("GAME_DATE") or "")[:10]
-        date_norm = date_utc_par_game.get(game_id) or date_boxscore
+        gid_key = str(game_id or "")
+        date_utc = date_utc_par_game.get(gid_key) or date_utc_par_game.get(game_id)
+        if not date_utc:
+            _schedule_join_miss_nba.add(gid_key or "?")
+        date_norm = (date_utc or date_boxscore or "")[:10]
         records.append({
             "season": season_year,
             "game_id": game_id,
@@ -560,6 +641,14 @@ def _fusionner_logs_saison(season_year, force=False):
             "opp_tov_pct": ff.get("OPP_TOV_PCT"),
             "opp_oreb_pct": ff.get("OPP_OREB_PCT"),
         })
+    if _schedule_join_miss_nba:
+        n_miss = len(_schedule_join_miss_nba)
+        log_nba(
+            f"⚠️ Join schedule UTC manquant pour {n_miss} game_id "
+            f"(repli GAME_DATE Eastern) — ex. {next(iter(_schedule_join_miss_nba))}",
+            level="warning",
+        )
+        _schedule_join_miss_nba.clear()
     return records
 
 
@@ -1476,30 +1565,67 @@ def calculer_impact_absences_nba(home, away, absences_by_team, player_stats=None
                 continue
             if side == "home":
                 d_home -= impact
-                d_away += impact * 0.25
+                d_away += impact * NBA_ABSENCE_OPP_SHARE
             else:
                 d_away -= impact
-                d_home += impact * 0.25
+                d_home += impact * NBA_ABSENCE_OPP_SHARE
             details.append(f"{tri}:{nom}({status[:3]},{impact:.1f})")
     return round(d_home, 2), round(d_away, 2), ";".join(details[:8])
 
 
-def ajuster_probas_apres_absences_nba(probas, delta_mu_home, delta_mu_away, lignes_spread=None, lignes_total=None):
-    """Recalcule moneyline/spread/total après déplacement des mu (absences)."""
-    if abs(delta_mu_home) < 1e-9 and abs(delta_mu_away) < 1e-9:
+def appliquer_simulations_nba(probas, lignes_spread=None, lignes_total=None):
+    """Remplace les probas spread/total par le Monte Carlo discret, si actif.
+
+    Le moneyline de lecture suit aussi la simulation (prolongation incluse).
+    Sans numpy, ou si NBA_SIM_ACTIF=false, les probas normales restent en place.
+    """
+    if not NBA_SIM_ACTIF or not numpy_disponible() or not probas:
         return probas
-    mu_h = max(float(probas["mu_home"]) + float(delta_mu_home), 1.0)
-    mu_a = max(float(probas["mu_away"]) + float(delta_mu_away), 1.0)
-    sigma_h = probas.get("sigma_home")
-    sigma_a = probas.get("sigma_away")
-    rho = probas.get("rho")
+    try:
+        sim = simuler_match_nba(
+            float(probas["mu_home"]),
+            float(probas["mu_away"]),
+            float(probas.get("sigma_home") or 12.0),
+            float(probas.get("sigma_away") or 12.0),
+            float(probas.get("rho") or 0.0),
+            n=NBA_SIM_N,
+            seed_key=(
+                f"{probas.get('home')}|{probas.get('away')}|{probas.get('date')}|"
+                f"{float(probas['mu_home']):.2f}|{float(probas['mu_away']):.2f}|"
+                f"{float(probas.get('sigma_home') or 0):.3f}|{NBA_SIM_N}"
+            ),
+            lignes_spread=list(lignes_spread if lignes_spread is not None else (probas.get("spread") or {})),
+            lignes_total=list(lignes_total if lignes_total is not None else (probas.get("total") or {})),
+        )
+    except (RuntimeError, ValueError, TypeError) as e:
+        log_nba(f"⚠️ Simulations NBA indisponibles, repli formule : {e}", level="warning")
+        return probas
+    out = dict(probas)
+    out["moneyline"] = {"domicile": sim["p_home"], "exterieur": sim["p_away"]}
+    if sim.get("spread"):
+        merged = dict(out.get("spread") or {})
+        merged.update(sim["spread"])
+        out["spread"] = merged
+    if sim.get("total"):
+        merged_t = dict(out.get("total") or {})
+        merged_t.update(sim["total"])
+        out["total"] = merged_t
+    out["simulation"] = sim
+    out["sim_n"] = sim["n"]
+    out["sim_se"] = sim["se_home"]
+    return out
+
+
+def _recompute_probas_mu_nba(probas, mu_h, mu_a, sigma_h, sigma_a, rho, lignes_spread=None, lignes_total=None):
+    """Recalcule ML / spread / total à partir de mu + sigma."""
     p_dom, p_ext = prob_moneyline_nba(mu_h, mu_a, sigma_h, sigma_a, rho)
     out = dict(probas)
     out["mu_home"] = round(mu_h, 2)
     out["mu_away"] = round(mu_a, 2)
+    out["sigma_home"] = sigma_h
+    out["sigma_away"] = sigma_a
+    out["rho"] = rho
     out["moneyline"] = {"domicile": round(p_dom, 4), "exterieur": round(p_ext, 4)}
-    out["delta_mu_home_absences"] = delta_mu_home
-    out["delta_mu_away_absences"] = delta_mu_away
     spreads = {}
     for ligne in (lignes_spread if lignes_spread is not None else (probas.get("spread") or {}).keys()):
         p_d, p_p, p_e = prob_spread_nba(mu_h, mu_a, ligne, sigma_h, sigma_a, rho)
@@ -1510,7 +1636,183 @@ def ajuster_probas_apres_absences_nba(probas, delta_mu_home, delta_mu_away, lign
         totals[ligne] = {"over": round(p_o, 4), "push": round(p_p, 4), "under": round(p_u, 4)}
     out["spread"] = spreads
     out["total"] = totals
+    return appliquer_simulations_nba(out, lignes_spread=list(spreads), lignes_total=list(totals))
+
+
+def elargir_sigma_incertitude_nba(probas, gp_moyen=None, abs_pts=0.0, lignes_spread=None, lignes_total=None):
+    """Élargit sigma si GP faible ou absences lourdes, puis recalcule les probas."""
+    if not NBA_SIGMA_UNCERTAINTY_ACTIF:
+        return probas
+    gp_plein = max(NBA_MODEL_TRUST_GP_PLEIN, 1.0)
+    gp = max(float(gp_moyen or 0.0), 0.0)
+    facteur = 1.0 + NBA_SIGMA_GP_EXTRA * max(0.0, 1.0 - min(gp, gp_plein) / gp_plein)
+    facteur += NBA_SIGMA_ABS_PER_PT * max(float(abs_pts or 0.0), 0.0)
+    if abs(facteur - 1.0) < 1e-9:
+        return probas
+    sigma_h = float(probas.get("sigma_home") or nba_params.get_sigma_team()) * facteur
+    sigma_a = float(probas.get("sigma_away") or nba_params.get_sigma_team()) * facteur
+    return _recompute_probas_mu_nba(
+        probas, float(probas["mu_home"]), float(probas["mu_away"]),
+        sigma_h, sigma_a, probas.get("rho"),
+        lignes_spread=lignes_spread, lignes_total=lignes_total,
+    )
+
+
+def ajuster_probas_apres_absences_nba(probas, delta_mu_home, delta_mu_away, lignes_spread=None, lignes_total=None):
+    """Recalcule moneyline/spread/total après déplacement des mu (absences)."""
+    if abs(delta_mu_home) < 1e-9 and abs(delta_mu_away) < 1e-9:
+        out = dict(probas)
+        out["delta_mu_home_absences"] = 0.0
+        out["delta_mu_away_absences"] = 0.0
+        out["delta_total_absences"] = 0.0
+        return out
+    mu_h = max(float(probas["mu_home"]) + float(delta_mu_home), 1.0)
+    mu_a = max(float(probas["mu_away"]) + float(delta_mu_away), 1.0)
+    abs_pts = abs(float(delta_mu_home)) + abs(float(delta_mu_away))
+    gp_moyen = (
+        float((probas.get("rating_home") or {}).get("gp") or 0)
+        + float((probas.get("rating_away") or {}).get("gp") or 0)
+    ) / 2.0
+    out = _recompute_probas_mu_nba(
+        probas, mu_h, mu_a,
+        probas.get("sigma_home"), probas.get("sigma_away"), probas.get("rho"),
+        lignes_spread=lignes_spread, lignes_total=lignes_total,
+    )
+    out["delta_mu_home_absences"] = delta_mu_home
+    out["delta_mu_away_absences"] = delta_mu_away
+    out["delta_total_absences"] = round(
+        (mu_h + mu_a) - (float(probas["mu_home"]) + float(probas["mu_away"])), 2
+    )
+    out = elargir_sigma_incertitude_nba(
+        out, gp_moyen=gp_moyen, abs_pts=abs_pts,
+        lignes_spread=lignes_spread, lignes_total=lignes_total,
+    )
     return out
+
+
+def _logit_nba(p):
+    p = min(max(float(p), 1e-6), 1.0 - 1e-6)
+    return math.log(p / (1.0 - p))
+
+
+def _sigmoid_nba(x):
+    if x >= 0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def _charger_platt_nba():
+    global _platt_cache_nba
+    if _platt_cache_nba is not None:
+        return _platt_cache_nba
+    path = NBA_CALIB_PLATT_FILE
+    if not os.path.isabs(path):
+        path = os.path.join(_PROJECT_ROOT, path)
+    if not os.path.isfile(path):
+        _platt_cache_nba = {}
+        return _platt_cache_nba
+    try:
+        with open(path, encoding="utf-8") as f:
+            _platt_cache_nba = json.load(f) or {}
+    except (OSError, json.JSONDecodeError):
+        _platt_cache_nba = {}
+    return _platt_cache_nba
+
+
+def _appliquer_platt_p_nba(p, marche):
+    if not NBA_CALIB_PLATT_ACTIF or p is None:
+        return p
+    params = (_charger_platt_nba().get(str(marche).upper()) or {})
+    if "a" not in params or "b" not in params:
+        return p
+    b = float(params["b"])
+    # Garde-fou : une pente ~0 ou négative détruit le ranking (fit sur ligne non principale).
+    if b < 0.25 or b > 2.5:
+        return p
+    return _sigmoid_nba(float(params["a"]) + b * _logit_nba(p))
+
+
+def calibrer_probabilites_platt_nba(probas):
+    """Calibration Platt par marché (identité si fichier absent)."""
+    if not NBA_CALIB_PLATT_ACTIF or not probas:
+        return probas
+    out = copy.deepcopy(probas)
+    ml = out.get("moneyline") or {}
+    if "domicile" in ml and "exterieur" in ml:
+        p_d = _appliquer_platt_p_nba(ml["domicile"], "ML")
+        p_e = 1.0 - p_d
+        s = p_d + p_e
+        out["moneyline"] = {"domicile": round(p_d / s, 4), "exterieur": round(p_e / s, 4)}
+    spreads = {}
+    for ligne, probs in (out.get("spread") or {}).items():
+        p_d = _appliquer_platt_p_nba(probs.get("domicile"), "SPREAD")
+        p_e = _appliquer_platt_p_nba(probs.get("exterieur"), "SPREAD")
+        p_p = float(probs.get("push") or 0.0)
+        scale = max(1.0 - p_p, 1e-6)
+        s = (p_d or 0) + (p_e or 0)
+        if s <= 0:
+            spreads[ligne] = probs
+            continue
+        spreads[ligne] = {
+            "domicile": round((p_d / s) * scale, 4),
+            "push": round(p_p, 4),
+            "exterieur": round((p_e / s) * scale, 4),
+        }
+    out["spread"] = spreads
+    totals = {}
+    for ligne, probs in (out.get("total") or {}).items():
+        p_o = _appliquer_platt_p_nba(probs.get("over"), "TOTAL")
+        p_u = _appliquer_platt_p_nba(probs.get("under"), "TOTAL")
+        p_p = float(probs.get("push") or 0.0)
+        scale = max(1.0 - p_p, 1e-6)
+        s = (p_o or 0) + (p_u or 0)
+        if s <= 0:
+            totals[ligne] = probs
+            continue
+        totals[ligne] = {
+            "over": round((p_o / s) * scale, 4),
+            "push": round(p_p, 4),
+            "under": round((p_u / s) * scale, 4),
+        }
+    out["total"] = totals
+    return out
+
+
+def _facteur_scoring_recent_nba(par_equipe, date_ref, league_avg):
+    """Ratio total ligue récent / total implicite du snapshot PIT (clip 0.92-1.08)."""
+    if NBA_SCORING_RECENT_JOURS <= 0:
+        return 1.0
+    d_ref = _parse_date_nba(date_ref)
+    if not d_ref:
+        return 1.0
+    d0 = d_ref - timedelta(days=NBA_SCORING_RECENT_JOURS)
+    seen, totaux = set(), []
+    date_cut = d_ref.isoformat()
+    d0_s = d0.isoformat()
+    for games in (par_equipe or {}).values():
+        for g in games:
+            d = str(g.get("date") or "")[:10]
+            if not (d0_s <= d < date_cut):
+                continue
+            gid = g.get("game_id")
+            if gid in seen:
+                continue
+            seen.add(gid)
+            try:
+                totaux.append(float(g.get("pts") or 0) + float(g.get("pts_adv") or 0))
+            except (TypeError, ValueError):
+                continue
+    if len(totaux) < 20:
+        return 1.0
+    recent = sum(totaux) / len(totaux)
+    lg_rtg = float((league_avg or {}).get("off_rating") or 114.0)
+    lg_pace = float((league_avg or {}).get("pace") or 99.0)
+    model_lg = 2.0 * lg_rtg * lg_pace / 100.0
+    if model_lg <= 1.0:
+        return 1.0
+    return min(max(recent / model_lg, 0.92), 1.08)
 
 
 # ==========================================
@@ -1629,7 +1931,7 @@ def _snapshot_ligue_decay(par_equipe, date_ref, half_life_jours):
     Retourne un dict team -> stats (ou ``None`` si l'équipe n'a aucun match)."""
     snap = {}
     for team, games in par_equipe.items():
-        games_avant = [g for g in games if g["date"] < date_ref]
+        games_avant = [g for g in games if str(g.get("date") or "")[:10] < str(date_ref)[:10]]
         snap[team] = _stats_brutes_decay_equipe(games_avant, date_ref, half_life_jours)
     return snap
 
@@ -1935,6 +2237,36 @@ def _contexte_repos_equipe(games_avant, date_ref):
     return diff <= 1, diff
 
 
+def _contexte_repos_schedule_nba(team, date_ref, season_year=None):
+    """Repos lu sur le calendrier UTC, sans dépendre des box scores.
+
+    Utile quand stats.nba.com timeout et que le cache game logs est absent
+    ou en retard : le schedule suffit pour savoir si l'équipe a joué la veille.
+    Retourne ``None`` si le calendrier n'a aucun match antérieur.
+    """
+    if not team or not date_ref:
+        return None
+    d_ref = _parse_date_nba(str(date_ref)[:10])
+    if not d_ref:
+        return None
+    season_year = season_year or NBA_SEASON
+    dates = []
+    for saison in (season_year, season_year - 1):
+        for m in _lire_schedule_disque_nba(saison) or []:
+            if team not in (m.get("domicile"), m.get("exterieur")):
+                continue
+            d = str(m.get("date_utc") or "")[:10]
+            if d and d < str(date_ref)[:10]:
+                dates.append(d)
+    if not dates:
+        return None
+    d_last = _parse_date_nba(max(dates))
+    if not d_last:
+        return None
+    diff = (d_ref - d_last).days
+    return diff <= 1, diff
+
+
 def _ff_to_ortg(efg, tov, orb, fta, coefs=None):
     """Convertit un quadruplet Four Factors (fractions 0-1) → ORtg (pts/100).
 
@@ -2158,6 +2490,7 @@ def calculer_probabilites_match_nba(
     lignes entières).
     """
     season_year = season_year or NBA_SEASON
+    date_ref = str(date_ref or "")[:10]
     records = _fusionner_logs_saison(season_year, force=force)
     par_equipe = _grouper_records_par_equipe(records)
 
@@ -2181,10 +2514,17 @@ def calculer_probabilites_match_nba(
     rating_home = _rating_ajuste_equipe(home, snap, league_avg, prior_n1, n_prior, blend_gp_plein)
     rating_away = _rating_ajuste_equipe(away, snap, league_avg, prior_n1, n_prior, blend_gp_plein)
 
-    games_home_avant = [g for g in par_equipe.get(home, []) if g["date"] < date_ref]
-    games_away_avant = [g for g in par_equipe.get(away, []) if g["date"] < date_ref]
+    games_home_avant = [g for g in par_equipe.get(home, []) if str(g.get("date") or "")[:10] < date_ref]
+    games_away_avant = [g for g in par_equipe.get(away, []) if str(g.get("date") or "")[:10] < date_ref]
     home_b2b, home_rest = _contexte_repos_equipe(games_home_avant, date_ref)
     away_b2b, away_rest = _contexte_repos_equipe(games_away_avant, date_ref)
+    # Le calendrier prime : les box scores peuvent manquer ou être en retard.
+    repos_home_sched = _contexte_repos_schedule_nba(home, date_ref, season_year)
+    repos_away_sched = _contexte_repos_schedule_nba(away, date_ref, season_year)
+    if repos_home_sched is not None:
+        home_b2b, home_rest = repos_home_sched
+    if repos_away_sched is not None:
+        away_b2b, away_rest = repos_away_sched
 
     mu_home, mu_away = calculer_mu_points(
         rating_home,
@@ -2197,10 +2537,25 @@ def calculer_probabilites_match_nba(
         away_rest_jours=away_rest,
         altitude_domicile=nba_params.is_altitude_team(home),
     )
+    scale_score = _facteur_scoring_recent_nba(par_equipe, date_ref, league_avg)
+    mu_home *= scale_score
+    mu_away *= scale_score
 
     sigma_home = nba_params.get_sigma_team(home)
     sigma_away = nba_params.get_sigma_team(away)
     rho = nba_params.get_rho_scores()
+    gp_moyen = (float(rating_home.get("gp") or 0) + float(rating_away.get("gp") or 0)) / 2.0
+    if NBA_SIGMA_UNCERTAINTY_ACTIF:
+        gp_plein = max(NBA_MODEL_TRUST_GP_PLEIN, 1.0)
+        facteur = 1.0 + NBA_SIGMA_GP_EXTRA * max(0.0, 1.0 - min(gp_moyen, gp_plein) / gp_plein)
+        sigma_home *= facteur
+        sigma_away *= facteur
+    if NBA_SD_DIFF_MIN > 0:
+        sd = _sigma_diff(sigma_home, sigma_away, rho)
+        if sd < NBA_SD_DIFF_MIN:
+            scale_sd = NBA_SD_DIFF_MIN / sd
+            sigma_home *= scale_sd
+            sigma_away *= scale_sd
 
     p_dom_ml, p_ext_ml = prob_moneyline_nba(mu_home, mu_away, sigma_home, sigma_away, rho)
 
@@ -2214,25 +2569,32 @@ def calculer_probabilites_match_nba(
         p_over, p_push, p_under = prob_total_nba(mu_home, mu_away, ligne, sigma_home, sigma_away, rho)
         totals[ligne] = {"over": round(p_over, 4), "push": round(p_push, 4), "under": round(p_under, 4)}
 
-    return {
-        "home": home,
-        "away": away,
-        "date": date_ref,
-        "mu_home": round(mu_home, 2),
-        "mu_away": round(mu_away, 2),
-        "sigma_home": sigma_home,
-        "sigma_away": sigma_away,
-        "rho": rho,
-        "rating_home": rating_home,
-        "rating_away": rating_away,
-        "home_b2b": home_b2b,
-        "away_b2b": away_b2b,
-        "home_rest_jours": home_rest,
-        "away_rest_jours": away_rest,
-        "moneyline": {"domicile": round(p_dom_ml, 4), "exterieur": round(p_ext_ml, 4)},
-        "spread": spreads,
-        "total": totals,
-    }
+    return appliquer_simulations_nba(
+        {
+            "home": home,
+            "away": away,
+            "date": date_ref,
+            "mu_home": round(mu_home, 2),
+            "mu_away": round(mu_away, 2),
+            "sigma_home": sigma_home,
+            "sigma_away": sigma_away,
+            "rho": rho,
+            "rating_home": rating_home,
+            "rating_away": rating_away,
+            "home_b2b": home_b2b,
+            "away_b2b": away_b2b,
+            "home_rest_jours": home_rest,
+            "away_rest_jours": away_rest,
+            "scoring_scale": round(scale_score, 4),
+            "mu_home_raw": round(mu_home, 2),
+            "mu_away_raw": round(mu_away, 2),
+            "moneyline": {"domicile": round(p_dom_ml, 4), "exterieur": round(p_ext_ml, 4)},
+            "spread": spreads,
+            "total": totals,
+        },
+        lignes_spread=lignes_spread,
+        lignes_total=lignes_total,
+    )
 
 
 # ==========================================
@@ -2531,12 +2893,14 @@ def _edge_minimum_dynamique_nba(gp_moyen, marche=None):
 
 def calculate_kelly_nba(
     true_prob, book_odds, bankroll, kelly_mult=1.0, gp_moyen=None,
-    edge_min_override=None, marche=None, p_lose=None,
+    edge_min_override=None, marche=None, p_lose=None, cote_opposee=None, p_marche=None,
 ):
     """Kelly fractionnel + cap % bankroll (pattern NHL).
 
     ``p_lose`` : proba de perte hors push (spread/total). Si fourni, on
     renormalise win/(win+lose) pour ne pas traiter le push comme une perte.
+    Edge vs no-vig Shin si ``NBA_EDGE_NOVIG`` et cote opposée / ``p_marche``.
+    ``NBA_EDGE_MAX`` : rejette les edges trop hauts (surconfiance).
     """
     if book_odds is None or book_odds <= 1.0 or true_prob is None or true_prob <= 0.01:
         return None
@@ -2553,11 +2917,23 @@ def calculate_kelly_nba(
         p_eff = true_prob
     if p_eff >= 0.99:
         return None
-    edge = p_eff - (1.0 / book_odds)
+    p_ref = 1.0 / book_odds
+    if p_marche is not None:
+        try:
+            p_ref = float(p_marche)
+        except (TypeError, ValueError):
+            p_ref = 1.0 / book_odds
+    elif NBA_EDGE_NOVIG and cote_opposee:
+        p_nv, _ = proba_no_vig_shin_2way(book_odds, cote_opposee)
+        if p_nv is not None:
+            p_ref = p_nv
+    edge = p_eff - p_ref
     edge_min = _edge_minimum_dynamique_nba(gp_moyen, marche=marche)
     if edge_min_override is not None:
         edge_min = max(edge_min, float(edge_min_override))
     if edge <= edge_min:
+        return None
+    if NBA_EDGE_MAX > 0 and edge > NBA_EDGE_MAX:
         return None
     b = book_odds - 1.0
     fraction_kelly = NBA_KELLY_FRACTION * max(kelly_mult, 0.0)
@@ -2574,11 +2950,12 @@ def calculate_kelly_nba(
 
 
 def _construire_candidats_pari_nba(m, probas, cotes_match, bankroll, gp_moyen=None, kelly_mult=1.0):
-    """Évalue ML / SPREAD / TOTAL selon `NBA_MARCHES_ACTIFS`, à partir des
+    """Évalue SPREAD / TOTAL selon `NBA_MARCHES_ACTIFS`, à partir des
     probabilités déjà shrink (`shrink_probabilites_vers_marche_nba`) et des
-    cotes Pinnacle (`get_odds_for_match_nba`)."""
+    cotes Pinnacle (`get_odds_for_match_nba`). Le moneyline n'est jamais un candidat."""
     candidats = []
     kelly_kw = dict(bankroll=bankroll, kelly_mult=kelly_mult, gp_moyen=gp_moyen)
+    skip_total = abs(float(probas.get("delta_total_absences") or 0.0)) > NBA_TOTAL_SKIP_ABS_PTS
 
     def _ajouter(marche, type_pari, inv, cote_book, cote_vraie):
         if not inv:
@@ -2587,14 +2964,6 @@ def _construire_candidats_pari_nba(m, probas, cotes_match, bankroll, gp_moyen=No
             "type": type_pari, "inv": inv, "cote_book": cote_book, "cote_vraie": cote_vraie, "marche": marche,
         })
 
-    if "ML" in NBA_MARCHES_ACTIFS and "cote_1" in cotes_match and "cote_2" in cotes_match:
-        p_dom = probas["moneyline"]["domicile"]
-        p_ext = probas["moneyline"]["exterieur"]
-        inv = calculate_kelly_nba(p_dom, cotes_match["cote_1"], marche="ML", **kelly_kw)
-        _ajouter("ML", f"Victoire {m['home']}", inv, cotes_match["cote_1"], round(1 / max(p_dom, 0.001), 2))
-        inv = calculate_kelly_nba(p_ext, cotes_match["cote_2"], marche="ML", **kelly_kw)
-        _ajouter("ML", f"Victoire {m['away']}", inv, cotes_match["cote_2"], round(1 / max(p_ext, 0.001), 2))
-
     if "SPREAD" in NBA_MARCHES_ACTIFS:
         for ligne, prix in cotes_match.get("spreads", {}).items():
             probs_ligne = probas.get("spread", {}).get(ligne)
@@ -2602,25 +2971,36 @@ def _construire_candidats_pari_nba(m, probas, cotes_match, bankroll, gp_moyen=No
                 continue
             p_h, p_a = probs_ligne["domicile"], probs_ligne["exterieur"]
             if "home" in prix:
-                inv = calculate_kelly_nba(p_h, prix["home"], marche="SPREAD", p_lose=p_a, **kelly_kw)
+                inv = calculate_kelly_nba(
+                    p_h, prix["home"], marche="SPREAD", p_lose=p_a,
+                    cote_opposee=prix.get("away"), **kelly_kw,
+                )
                 _ajouter("SPREAD", f"{m['home']} {ligne:+g}", inv, prix["home"], round(1 / max(p_h, 0.001), 2))
             if "away" in prix:
-                inv = calculate_kelly_nba(p_a, prix["away"], marche="SPREAD", p_lose=p_h, **kelly_kw)
+                inv = calculate_kelly_nba(
+                    p_a, prix["away"], marche="SPREAD", p_lose=p_h,
+                    cote_opposee=prix.get("home"), **kelly_kw,
+                )
                 _ajouter("SPREAD", f"{m['away']} {-ligne:+g}", inv, prix["away"], round(1 / max(p_a, 0.001), 2))
 
-    if "TOTAL" in NBA_MARCHES_ACTIFS:
+    if "TOTAL" in NBA_MARCHES_ACTIFS and not skip_total:
         for ligne, prix in cotes_match.get("totals", {}).items():
             probs_ligne = probas.get("total", {}).get(ligne)
             if not probs_ligne:
                 continue
             p_o, p_u = probs_ligne["over"], probs_ligne["under"]
             if "over" in prix:
-                inv = calculate_kelly_nba(p_o, prix["over"], marche="TOTAL", p_lose=p_u, **kelly_kw)
+                inv = calculate_kelly_nba(
+                    p_o, prix["over"], marche="TOTAL", p_lose=p_u,
+                    cote_opposee=prix.get("under"), **kelly_kw,
+                )
                 _ajouter("TOTAL", f"OVER {ligne:g}", inv, prix["over"], round(1 / max(p_o, 0.001), 2))
             if "under" in prix:
-                inv = calculate_kelly_nba(p_u, prix["under"], marche="TOTAL", p_lose=p_o, **kelly_kw)
+                inv = calculate_kelly_nba(
+                    p_u, prix["under"], marche="TOTAL", p_lose=p_o,
+                    cote_opposee=prix.get("over"), **kelly_kw,
+                )
                 _ajouter("TOTAL", f"UNDER {ligne:g}", inv, prix["under"], round(1 / max(p_u, 0.001), 2))
-
     return candidats
 
 
@@ -2638,8 +3018,8 @@ def _selectionner_paris_nba(candidats):
     """Sélection des paris à prendre.
 
     - ``NBA_TOUS_CANDIDATS_ACTIF=false`` : 1 seul pari (max-edge du match)
-    - ``true`` (paper) : **au plus 1 pari par marché** (meilleur edge ML,
-      meilleur SPREAD, meilleur TOTAL) — jamais plusieurs lignes OVER/UNDER
+    - ``true`` (paper) : **au plus 1 pari par marché** (meilleur SPREAD,
+      meilleur TOTAL) — jamais plusieurs lignes OVER/UNDER
       ou handicaps sur le même match.
     """
     if not candidats:
@@ -2656,7 +3036,7 @@ def _selectionner_paris_nba(candidats):
         prev = meilleurs.get(marche)
         if prev is None or float(inv.get("edge") or 0) > float(prev["inv"].get("edge") or 0):
             meilleurs[marche] = cand
-    ordre = ["ML", "SPREAD", "TOTAL"]
+    ordre = ["SPREAD", "TOTAL"]
     out = [meilleurs[m] for m in ordre if m in meilleurs]
     for m, cand in meilleurs.items():
         if m not in ordre:
@@ -2815,8 +3195,28 @@ def _chemin_miroir_static_nba() -> str:
     return os.path.join(os.path.expanduser("~"), JOURNAL_NOM_NBA)
 
 
+def _migrer_colonnes_journal_nba():
+    """Réécrit le journal si de nouvelles colonnes ont été ajoutées."""
+    if not os.path.isfile(FICHIER_JOURNAL_NBA):
+        return
+    rows = _lire_journal_nba()
+    if not rows:
+        return
+    missing = [c for c in JOURNAL_COLONNES_NBA if c not in rows[0]]
+    if not missing:
+        return
+    for row in rows:
+        for c in missing:
+            row.setdefault(c, "")
+    _ecrire_journal_nba(rows, publier=False)
+    log_nba(f"📄 Journal NBA migré — colonnes ajoutées : {', '.join(missing)}")
+
+
 def assurer_journal_nba_existe():
     """Crée le CSV journal (header seul) s'il n'existe pas, et miroir static PA."""
+    if os.path.isfile(FICHIER_JOURNAL_NBA):
+        _migrer_colonnes_journal_nba()
+        return FICHIER_JOURNAL_NBA
     if not os.path.isfile(FICHIER_JOURNAL_NBA):
         try:
             parent = os.path.dirname(FICHIER_JOURNAL_NBA) or "."
@@ -2832,6 +3232,35 @@ def assurer_journal_nba_existe():
     # Toujours republier / miroir (même si le CSV existait déjà dans ~/data/)
     publier_journal_dashboard_nba()
     return FICHIER_JOURNAL_NBA
+
+
+def publier_projections_nba(fiches: list) -> None:
+    """Écrit les fiches du cycle pour le dashboard (canonique + miroir static)."""
+    if not NBA_FICHE_ACTIF:
+        return
+    payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "n": len(fiches),
+        "fiches": fiches,
+    }
+    try:
+        parent = os.path.dirname(FICHIER_PROJECTIONS_NBA)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = FICHIER_PROJECTIONS_NBA + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, FICHIER_PROJECTIONS_NBA)
+    except OSError as e:
+        log_nba(f"⚠️ Projections NBA non écrites : {e}", level="warning")
+        return
+    miroir = os.path.join(os.path.expanduser("~"), PROJECTIONS_NOM_NBA)
+    try:
+        if os.path.abspath(miroir) != os.path.abspath(FICHIER_PROJECTIONS_NBA):
+            shutil.copy2(FICHIER_PROJECTIONS_NBA, miroir)
+    except OSError as e:
+        log_nba(f"⚠️ Miroir projections static échoué : {e}", level="warning")
+    log_nba(f"🖼️ Fiches projection NBA → {FICHIER_PROJECTIONS_NBA} ({len(fiches)} match(s))")
 
 
 def publier_journal_dashboard_nba():
@@ -2884,6 +3313,7 @@ def enregistrer_transaction_nba(
     id_match, ext, dom, type_pari, vraie_cote_pari, investissement, cote_bookmaker,
     mu_ext=None, mu_dom=None, b2b_ext=False, b2b_dom=False,
     lineups_confirmes=True, impact_abs_ext=0.0, impact_abs_dom=0.0, absences="",
+    mu_ext_raw=None, mu_dom_raw=None, ligne_spread=None, ligne_total=None, move_pct=None,
 ):
     fichier_existe = os.path.isfile(FICHIER_JOURNAL_NBA)
     row = {
@@ -2910,6 +3340,11 @@ def enregistrer_transaction_nba(
         "Impact_Abs_Dom": impact_abs_dom,
         "Absences": absences or "",
         "CLV_OK": "NON",
+        "Mu_Ext_Raw": mu_ext_raw if mu_ext_raw is not None else "",
+        "Mu_Dom_Raw": mu_dom_raw if mu_dom_raw is not None else "",
+        "Ligne_Spread": ligne_spread if ligne_spread is not None else "",
+        "Ligne_Total": ligne_total if ligne_total is not None else "",
+        "Move_Pct": move_pct if move_pct is not None else "",
     }
     rows = _lire_journal_nba() if fichier_existe else []
     rows.append(row)
@@ -2930,25 +3365,256 @@ def envoyer_alerte_systeme_nba(message):
         log_nba(f"⚠️ Erreur Telegram système NBA : {e}", level="warning")
 
 
-def envoyer_alerte_nba(ext, dom, vraie_cote_pari, investissement, type_pari, dry_run=False):
+def _txt_alerte_nba(valeur) -> str:
+    """Texte d'alerte sans balisage : un underscore ne doit pas casser l'envoi."""
+    if valeur is None:
+        return "n/d"
+    texte = str(valeur).replace("\n", " ").strip()
+    return texte or "n/d"
+
+
+def _fmt_cote_alerte_nba(valeur) -> str:
+    try:
+        cote = float(valeur)
+    except (TypeError, ValueError):
+        return "n/d"
+    if cote <= 1.0:
+        return "n/d"
+    return f"{cote:.2f}"
+
+
+def _fmt_nb_alerte_nba(valeur, decimales=1, signe=False) -> str:
+    try:
+        nombre = float(valeur)
+    except (TypeError, ValueError):
+        return "n/d"
+    if signe:
+        return f"{nombre:+.{decimales}f}"
+    return f"{nombre:.{decimales}f}"
+
+
+def _proba_pct_alerte_nba(cote) -> str:
+    try:
+        cote_f = float(cote)
+    except (TypeError, ValueError):
+        return "n/d"
+    if cote_f <= 1.0:
+        return "n/d"
+    return f"{100.0 / cote_f:.1f}%"
+
+
+def _tip_paris_nba(date_utc) -> str:
+    tip = _parse_utc_nba(date_utc)
+    if tip is None:
+        return "n/d"
+    try:
+        local = tip.astimezone(ZoneInfo("Europe/Paris"))
+    except Exception:
+        return "n/d"
+    return local.strftime("%d/%m %H:%M") + " Paris"
+
+
+def _oui_non_alerte_nba(valeur) -> str:
+    if valeur is None:
+        return "n/d"
+    return "OUI" if bool(valeur) else "NON"
+
+
+def _absences_lisibles_nba(detail) -> str:
+    if detail is None:
+        return "n/d"
+    texte = str(detail).strip()
+    if not texte:
+        return "aucune"
+    groupes: dict[str, list[str]] = {}
+    ordre: list[str] = []
+    for morceau in texte.split(";"):
+        morceau = morceau.strip()
+        if not morceau:
+            continue
+        match = re.match(r"^([A-Za-z]{2,3}):(.+?)(?:\([^)]*\))?$", morceau)
+        if not match:
+            equipe, nom = "", morceau
+        else:
+            equipe, nom = match.group(1).upper(), match.group(2).strip()
+        court = nom.split()[-1] if nom.split() else nom
+        cle = equipe or "?"
+        if cle not in groupes:
+            groupes[cle] = []
+            ordre.append(cle)
+        groupes[cle].append(court)
+    morceaux = []
+    for cle in ordre:
+        noms = ", ".join(groupes[cle])
+        morceaux.append(noms if cle == "?" else f"{cle} {noms}")
+    return " ; ".join(morceaux) if morceaux else "aucune"
+
+
+def _ligne_pari_alerte_nba(type_pari, ext, dom):
+    """Lit le côté et la ligne depuis le libellé déjà retenu (OVER 219.5, NOP +4.5)."""
+    brut = str(type_pari or "").strip()
+    haut = brut.upper()
+    if haut.startswith("OVER") or haut.startswith("UNDER"):
+        morceaux = brut.split()
+        ligne = morceaux[1] if len(morceaux) > 1 else None
+        return "TOTAL", morceaux[0].upper(), ligne
+    match = re.match(r"^(\S+)\s+([+-]?\d+(?:\.\d+)?)$", brut)
+    if not match:
+        return "SPREAD", None, None
+    equipe, ligne = match.group(1), match.group(2)
+    if equipe not in (str(ext), str(dom)):
+        return "SPREAD", equipe, ligne
+    return "SPREAD", equipe, ligne
+
+
+def construire_message_alerte_nba(
+    ext, dom, vraie_cote_pari, investissement, type_pari, dry_run=False,
+    cote_pinnacle=None, marche=None, date_utc=None,
+    mu_ext=None, mu_dom=None, b2b_ext=None, b2b_dom=None,
+    lineups_confirmes=None, absences=None,
+    impact_abs_ext=None, impact_abs_dom=None,
+    ligne_spread=None, ligne_total=None, move_pct=None, p_novig=None,
+):
+    """Construit le texte Telegram d'un pari NBA, sans envoi réseau."""
+    inv = investissement or {}
+    ext_txt = _txt_alerte_nba(ext)
+    dom_txt = _txt_alerte_nba(dom)
+    pari_txt = _txt_alerte_nba(type_pari)
+    marche_code = (marche or _marche_depuis_type_pari_nba(type_pari) or "").upper()
+    if marche_code == "TOTAL":
+        marche_txt = "Total (O/U)"
+    elif marche_code == "SPREAD":
+        marche_txt = "Handicap asiatique"
+    else:
+        marche_txt = "n/d"
+
+    lignes = []
+    if dry_run:
+        lignes.append("🧪 DRY RUN — SIMULATION")
+        lignes.append("")
+    lignes.extend([
+        "🚨 SNIPER NBA DÉCLENCHÉ 🚨",
+        "",
+        f"{ext_txt} @ {dom_txt}",
+        f"Tip : {_tip_paris_nba(date_utc)}",
+        f"Marché : {marche_txt}",
+        "──────────────",
+        f"🎯 ORDRE : PARIER {pari_txt}",
+        f"Pinnacle : {_fmt_cote_alerte_nba(cote_pinnacle)}",
+        f"True Odds : {_fmt_cote_alerte_nba(vraie_cote_pari)}",
+    ])
+    modele_pct = _proba_pct_alerte_nba(vraie_cote_pari)
+    prise_pct = _proba_pct_alerte_nba(cote_pinnacle)
+    lignes.append(f"Modèle {modele_pct} vs cote prise {prise_pct}")
+    if p_novig is not None:
+        try:
+            lignes.append(f"Marché no-vig : {float(p_novig) * 100:.1f}%")
+        except (TypeError, ValueError):
+            lignes.append("Marché no-vig : n/d")
+
+    score_ext = _fmt_nb_alerte_nba(mu_ext)
+    score_dom = _fmt_nb_alerte_nba(mu_dom)
+    lignes.append(f"Score projeté : {ext_txt} {score_ext} – {dom_txt} {score_dom}")
+
+    marche_lu, cote_pari, ligne_pari = _ligne_pari_alerte_nba(type_pari, ext, dom)
+    if marche_code == "TOTAL" or marche_lu == "TOTAL":
+        try:
+            total = float(mu_ext) + float(mu_dom)
+            total_txt = f"{total:.1f}"
+        except (TypeError, ValueError):
+            total_txt = "n/d"
+        ligne_txt = ligne_pari if ligne_pari is not None else _fmt_nb_alerte_nba(ligne_total)
+        sens = cote_pari or "n/d"
+        lignes.append(f"Total projeté : {total_txt} | ligne {ligne_txt} | {sens}")
+    else:
+        try:
+            mu_e, mu_d = float(mu_ext), float(mu_dom)
+            if cote_pari == str(dom):
+                ecart = mu_d - mu_e
+                equipe_ecart = dom_txt
+            else:
+                ecart = mu_e - mu_d
+                equipe_ecart = ext_txt if cote_pari in (None, str(ext)) else _txt_alerte_nba(cote_pari)
+            ecart_txt = f"{equipe_ecart} {ecart:+.1f}"
+        except (TypeError, ValueError):
+            ecart_txt = "n/d"
+        if ligne_pari is not None:
+            try:
+                ligne_txt = f"{float(ligne_pari):+.1f}"
+            except (TypeError, ValueError):
+                ligne_txt = _txt_alerte_nba(ligne_pari)
+        elif ligne_spread is not None:
+            ligne_txt = _fmt_nb_alerte_nba(ligne_spread, signe=True)
+        else:
+            ligne_txt = "n/d"
+        lignes.append(f"Écart projeté : {ecart_txt} | ligne {ligne_txt}")
+
+    edge = inv.get("edge")
+    edge_txt = "n/d" if edge is None else f"+{edge}%"
+    lignes.append(f"🔥 Edge : {edge_txt}")
+    lignes.append(
+        f"B2B : {ext_txt} {_oui_non_alerte_nba(b2b_ext)} | {dom_txt} {_oui_non_alerte_nba(b2b_dom)}"
+    )
+    if lineups_confirmes is None:
+        lineups_txt = "n/d"
+    else:
+        lineups_txt = "confirmés" if bool(lineups_confirmes) else "non confirmés"
+    lignes.append(f"Lineups : {lineups_txt}")
+    lignes.append(f"Absences : {_absences_lisibles_nba(absences)}")
+    lignes.append(
+        f"Impact absences : {ext_txt} {_fmt_nb_alerte_nba(impact_abs_ext, signe=True)} | "
+        f"{dom_txt} {_fmt_nb_alerte_nba(impact_abs_dom, signe=True)}"
+    )
+    if move_pct is not None:
+        try:
+            lignes.append(f"Move : {float(move_pct) * 100:+.1f}%")
+        except (TypeError, ValueError):
+            pass
+
+    pct = inv.get("pct_bankroll")
+    if pct is None:
+        mise_pct_txt = "n/d"
+    else:
+        try:
+            pct_f = float(pct)
+            if NBA_MISE_MAX_PCT > 0 and pct_f >= NBA_MISE_MAX_PCT - 1e-9:
+                mise_pct_txt = f"{pct_f:.1f}% bankroll (plafond)"
+            else:
+                mise_pct_txt = f"{pct_f:.1f}% bankroll"
+        except (TypeError, ValueError):
+            mise_pct_txt = "n/d"
+    mise = inv.get("mise")
+    mise_txt = "n/d" if mise is None else f"{mise} €"
+    lignes.extend([
+        f"⚖️ Mise : {mise_pct_txt}",
+        f"💵 MISE : {mise_txt}",
+        "──────────────",
+    ])
+    if dry_run:
+        lignes.append("Paper / DRY RUN — journal écrit, pas de mise réelle")
+    return "\n".join(lignes)
+
+
+def envoyer_alerte_nba(
+    ext, dom, vraie_cote_pari, investissement, type_pari, dry_run=False, **contexte
+):
     if not NBA_TELEGRAM_TOKEN or not NBA_TELEGRAM_CHAT_ID:
         log_nba("⚠️ Telegram NBA non configuré — alerte non envoyée.", level="warning")
         return
-    prefix = "🧪 **[DRY RUN — SIMULATION]**\n\n" if dry_run else ""
-    msg = (
-        prefix + f"🚨 **SNIPER NBA DÉCLENCHÉ** 🚨\n\nExt: 🏀 **{ext}**\nDom: 🏠 **{dom}**\n"
-        f"──────────────\n🎯 **ORDRE : PARIER {type_pari}**\n"
-        f"🔥 Edge : **+{investissement['edge']}%**\n⚖️ Kelly : **{investissement['pct_bankroll']}%**\n"
-        f"💵 **MISE : {investissement['mise']} €**\n──────────────\n📊 True Odds: {vraie_cote_pari}"
+    msg = construire_message_alerte_nba(
+        ext, dom, vraie_cote_pari, investissement, type_pari, dry_run=dry_run, **contexte
     )
-    if dry_run:
-        msg += "\n\n_(Paper / DRY RUN — journal écrit, pas de mise réelle)_"
     try:
-        requests.post(
+        reponse = requests.post(
             f"https://api.telegram.org/bot{NBA_TELEGRAM_TOKEN}/sendMessage",
-            json={"chat_id": NBA_TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"},
+            json={"chat_id": NBA_TELEGRAM_CHAT_ID, "text": msg},
             timeout=10,
         )
+        if reponse.status_code != 200:
+            log_nba(
+                f"⚠️ Telegram NBA HTTP {reponse.status_code} — alerte non confirmée.",
+                level="warning",
+            )
     except Exception as e:
         log_nba(f"⚠️ Erreur Telegram NBA : {e}", level="warning")
 
@@ -3999,16 +4665,563 @@ def _executer_opportunite_nba(opp):
         f"{best['type']} ({away} @ {home}) mise {best['inv']['mise']} €"
         + (" [DRY RUN]" if NBA_DRY_RUN else "")
     )
-    envoyer_alerte_nba(away, home, best["cote_vraie"], best["inv"], best["type"], dry_run=NBA_DRY_RUN)
+    envoyer_alerte_nba(
+        away, home, best["cote_vraie"], best["inv"], best["type"], dry_run=NBA_DRY_RUN,
+        cote_pinnacle=best.get("cote_book"),
+        marche=best.get("marche"),
+        date_utc=opp.get("date_utc"),
+        mu_ext=opp.get("mu_away"), mu_dom=opp.get("mu_home"),
+        b2b_ext=opp.get("away_b2b"), b2b_dom=opp.get("home_b2b"),
+        lineups_confirmes=opp.get("lineups_confirmes"),
+        absences=opp.get("absences_detail", ""),
+        impact_abs_ext=opp.get("impact_abs_away"),
+        impact_abs_dom=opp.get("impact_abs_home"),
+        ligne_spread=opp.get("ligne_spread"),
+        ligne_total=opp.get("ligne_total"),
+        move_pct=opp.get("move_pct"),
+    )
+    skips_marquer_pris(FICHIER_SKIPS_NBA, "NBA", str(opp.get("id_match") or "").split("|")[0], best["type"])
     enregistrer_transaction_nba(
         opp["id_match"], away, home, best["type"], best["cote_vraie"], best["inv"], best["cote_book"],
         mu_ext=opp.get("mu_away"), mu_dom=opp.get("mu_home"),
-        b2b_ext=opp.get("away_b2b", False), b2b_dom=opp.get("home_b2b", False),
+        b2b_ext=bool(opp.get("away_b2b", False)), b2b_dom=bool(opp.get("home_b2b", False)),
         lineups_confirmes=opp.get("lineups_confirmes", True),
         impact_abs_ext=opp.get("impact_abs_away", 0.0),
         impact_abs_dom=opp.get("impact_abs_home", 0.0),
         absences=opp.get("absences_detail", ""),
+        mu_ext_raw=opp.get("mu_away_raw"), mu_dom_raw=opp.get("mu_home_raw"),
+        ligne_spread=opp.get("ligne_spread"), ligne_total=opp.get("ligne_total"),
+        move_pct=opp.get("move_pct"),
     )
+
+
+def _edge_pct_nba(prob, cote):
+    try:
+        p, c = float(prob), float(cote)
+    except (TypeError, ValueError):
+        return None
+    if c <= 1.0 or p <= 0:
+        return None
+    return (p - 1.0 / c) * 100.0
+
+
+def _journaliser_ecartes_nba(m, probas, cotes_match, retenus_types, raison, candidat_types=None):
+    """Log les sélections non prises. N'influence pas la décision."""
+    if not skips_actif("NBA"):
+        return
+    home, away = m.get("home"), m.get("away")
+    gid = str(m.get("game_id") or "")
+    kick = m.get("date_utc") or ""
+    emin = skips_edge_min_pct("NBA")
+    retenus = set(retenus_types or [])
+    candidats = set(candidat_types or [])
+
+    def _log(marche, pari, prob, cote):
+        if pari in retenus:
+            return
+        raison_ligne = raison
+        if raison != "LINEUPS":
+            raison_ligne = "SELECTION" if pari in candidats else "EDGE_SOUS_SEUIL"
+        edge = _edge_pct_nba(prob, cote)
+        if edge is None:
+            return
+        enregistrer_skip(
+            FICHIER_SKIPS_NBA,
+            sport="NBA",
+            id_match=gid,
+            pari=pari,
+            raison=raison_ligne,
+            cote_ref=cote,
+            edge_pct=edge,
+            kickoff=kick,
+            exterieur=away,
+            domicile=home,
+            marche=marche,
+            vraie_cote=(1.0 / prob) if prob else None,
+            edge_min_pct=emin,
+        )
+
+    if "SPREAD" in NBA_MARCHES_ACTIFS:
+        for ligne, prix in (cotes_match.get("spreads") or {}).items():
+            probs = (probas.get("spread") or {}).get(ligne) or {}
+            if "home" in prix:
+                _log("SPREAD", f"{home} {float(ligne):+g}", probs.get("domicile"), prix["home"])
+            if "away" in prix:
+                _log("SPREAD", f"{away} {-float(ligne):+g}", probs.get("exterieur"), prix["away"])
+    if "TOTAL" in NBA_MARCHES_ACTIFS:
+        for ligne, prix in (cotes_match.get("totals") or {}).items():
+            probs = (probas.get("total") or {}).get(ligne) or {}
+            if "over" in prix:
+                _log("TOTAL", f"OVER {float(ligne):g}", probs.get("over"), prix["over"])
+            if "under" in prix:
+                _log("TOTAL", f"UNDER {float(ligne):g}", probs.get("under"), prix["under"])
+    publier_skips(FICHIER_SKIPS_NBA)
+
+
+def _maj_suivi_skips_nba(odds_cache=None):
+    if not skips_actif("NBA"):
+        return
+    odds_cache = odds_cache if odds_cache is not None else fetch_all_pinnacle_odds_nba()
+
+    def _close(row):
+        cote, meta = _extraire_cote_clv_nba(
+            row.get("Domicile"), row.get("Exterieur"), row.get("Pari"),
+            row.get("Cote_CLV"), odds_cache, retourner_meta=True,
+        )
+        if not meta.get("trouve"):
+            return None
+        return cote
+
+    actualiser_clv_n = skips_actualiser_clv(FICHIER_SKIPS_NBA, _close)
+
+    def _settle(row):
+        gid = str(row.get("ID_Match") or "").split("|")[0]
+        res = get_match_result_nba(
+            gid, home=row.get("Domicile"), away=row.get("Exterieur"),
+            date_utc=row.get("Kickoff") or row.get("Date"),
+        )
+        if not res:
+            return None
+        score_ext, score_dom = res
+        gagne, push = regler_pari_nba(
+            row.get("Pari"), row.get("Domicile"), row.get("Exterieur"), score_dom, score_ext,
+        )
+        cote = float(row.get("Cote_Ref") or 0)
+        if push:
+            return {"statut": "PUSH_FICTIF", "resultat": "PUSH", "pl": "0.00",
+                    "score_ext": score_ext, "score_dom": score_dom}
+        pl = round(cote - 1.0, 2) if gagne else -1.0
+        return {
+            "statut": "GAGNE_FICTIF" if gagne else "PERDU_FICTIF",
+            "resultat": "GAGNE" if gagne else "PERDU",
+            "pl": f"{pl:.2f}",
+            "score_ext": score_ext,
+            "score_dom": score_dom,
+        }
+
+    n_set = regler_skips(FICHIER_SKIPS_NBA, _settle)
+    if actualiser_clv_n or n_set:
+        publier_skips(FICHIER_SKIPS_NBA)
+
+
+def _lire_odds_history_nba():
+    default = {"games": {}}
+    if not os.path.exists(FICHIER_ODDS_HISTORY_NBA):
+        return default
+    try:
+        with open(FICHIER_ODDS_HISTORY_NBA, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {**default, **data}
+    except Exception:
+        return default
+
+
+def _sauver_odds_history_nba(data):
+    try:
+        os.makedirs(NBA_DATA_DIR, exist_ok=True)
+        with open(FICHIER_ODDS_HISTORY_NBA, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except OSError as e:
+        log_nba(f"⚠️ Historique line-move NBA non sauvé : {e}", level="warning")
+
+
+def _snapshot_from_cotes_nba(cotes):
+    snap = {"ts": datetime.now(timezone.utc).isoformat()}
+    if not cotes:
+        return snap
+    for key_src, key_dst in (("cote_1", "ml_home"), ("cote_2", "ml_away")):
+        if key_src in cotes:
+            snap[key_dst] = round(float(cotes[key_src]), 3)
+    if cotes.get("spreads"):
+        snap["spreads"] = {
+            str(ligne): {side: round(float(px), 3) for side, px in prix.items()}
+            for ligne, prix in cotes["spreads"].items()
+        }
+    if cotes.get("totals"):
+        snap["totals"] = {
+            str(ligne): {side: round(float(px), 3) for side, px in prix.items()}
+            for ligne, prix in cotes["totals"].items()
+        }
+    return snap
+
+
+def _snapshots_equivalents_nba(a, b):
+    for key in ("ml_home", "ml_away"):
+        try:
+            if abs(float(a.get(key) or 0) - float(b.get(key) or 0)) >= 0.005:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return (a.get("spreads") == b.get("spreads")) and (a.get("totals") == b.get("totals"))
+
+
+def enregistrer_snapshots_cotes_nba(matchs, odds_cache):
+    """Historise les cotes Pinnacle par match (1 entrée/cycle si mouvement)."""
+    if not NBA_LINE_MOVE_ACTIF or not matchs or not odds_cache:
+        return
+    data = _lire_odds_history_nba()
+    games = data.setdefault("games", {})
+    now = datetime.now(timezone.utc)
+    actifs = set()
+    for m in matchs:
+        gid = str(m.get("game_id") or "")
+        home, away = m.get("domicile"), m.get("exterieur")
+        if not gid or not home or not away:
+            continue
+        actifs.add(gid)
+        cotes = get_odds_for_match_nba(home, away, odds_cache)
+        if not cotes:
+            continue
+        snap = _snapshot_from_cotes_nba(cotes)
+        entry = games.setdefault(gid, {"home": home, "away": away, "snapshots": []})
+        entry["home"], entry["away"] = home, away
+        snaps = entry.setdefault("snapshots", [])
+        if snaps and _snapshots_equivalents_nba(snaps[-1], snap):
+            continue
+        snaps.append(snap)
+        if NBA_LINE_MAX_SNAPSHOTS > 0 and len(snaps) > NBA_LINE_MAX_SNAPSHOTS:
+            entry["snapshots"] = snaps[-NBA_LINE_MAX_SNAPSHOTS:]
+    for gid in list(games.keys()):
+        if gid in actifs:
+            continue
+        snaps = games[gid].get("snapshots", [])
+        if not snaps:
+            del games[gid]
+            continue
+        try:
+            last_ts = datetime.fromisoformat(snaps[-1]["ts"].replace("Z", "+00:00"))
+            if (now - last_ts).total_seconds() > 36 * 3600:
+                del games[gid]
+        except Exception:
+            del games[gid]
+    _sauver_odds_history_nba(data)
+
+
+def _cote_reference_candidat_nba(snapshot, candidat, home, away):
+    marche = (candidat.get("marche") or "").upper()
+    type_pari = candidat.get("type") or ""
+    if marche == "ML":
+        if f"Victoire {home}" == type_pari:
+            return snapshot.get("ml_home")
+        if f"Victoire {away}" == type_pari:
+            return snapshot.get("ml_away")
+    elif marche == "SPREAD" and snapshot.get("spreads"):
+        # type: "BOS -5.5" / "NYK +5.5"
+        parts = type_pari.rsplit(" ", 1)
+        if len(parts) != 2:
+            return None
+        team, ligne_s = parts
+        try:
+            ligne = float(ligne_s)
+        except ValueError:
+            return None
+        ligne_home = ligne if team == home else -ligne
+        prix = snapshot["spreads"].get(str(ligne_home)) or snapshot["spreads"].get(str(round(ligne_home, 1)))
+        if not prix:
+            for k, v in snapshot["spreads"].items():
+                try:
+                    if abs(float(k) - ligne_home) < 0.05:
+                        prix = v
+                        break
+                except ValueError:
+                    continue
+        if not prix:
+            return None
+        return prix.get("home") if team == home else prix.get("away")
+    elif marche == "TOTAL" and snapshot.get("totals"):
+        parts = type_pari.split(" ")
+        if len(parts) < 2:
+            return None
+        side = "over" if parts[0].upper() == "OVER" else "under"
+        ligne_s = parts[1]
+        prix = snapshot["totals"].get(ligne_s) or snapshot["totals"].get(str(round(float(ligne_s), 1)))
+        if not prix:
+            try:
+                cible = float(ligne_s)
+            except ValueError:
+                return None
+            for k, v in snapshot["totals"].items():
+                try:
+                    if abs(float(k) - cible) < 0.05:
+                        prix = v
+                        break
+                except ValueError:
+                    continue
+        if prix:
+            return prix.get(side)
+    return None
+
+
+def evaluer_steam_movement_nba(game_id, candidat, home, away):
+    """move_pct > 0 = cote allongée = steam contre nous."""
+    neutre = {"contre_nous": False, "avec_nous": False, "move_pct": 0.0, "reference": None, "age_min": 0}
+    if not NBA_LINE_MOVE_ACTIF:
+        return neutre
+    snaps = _lire_odds_history_nba().get("games", {}).get(str(game_id), {}).get("snapshots", [])
+    if len(snaps) < 2:
+        return neutre
+    now = datetime.now(timezone.utc)
+    ref_snap, age_min = None, 0
+    for snap in snaps:
+        try:
+            ts = datetime.fromisoformat(snap["ts"].replace("Z", "+00:00"))
+        except Exception:
+            continue
+        delta_min = (now - ts).total_seconds() / 60.0
+        if delta_min >= NBA_LINE_MIN_AGE_MIN:
+            ref_snap = snap
+            age_min = int(delta_min)
+            break
+    if ref_snap is None:
+        return neutre
+    ref_cote = _cote_reference_candidat_nba(ref_snap, candidat, home, away)
+    try:
+        cote_actuelle = float(candidat.get("cote_book"))
+        ref_cote = float(ref_cote)
+    except (TypeError, ValueError):
+        return {**neutre, "age_min": age_min}
+    if ref_cote <= 1.0 or cote_actuelle <= 1.0:
+        return {**neutre, "reference": ref_cote, "age_min": age_min}
+    move_pct = (cote_actuelle - ref_cote) / ref_cote
+    return {
+        "contre_nous": move_pct >= NBA_LINE_STEAM_WARN_PCT,
+        "avec_nous": move_pct <= -NBA_LINE_STEAM_WARN_PCT,
+        "move_pct": round(move_pct, 4),
+        "reference": round(ref_cote, 3),
+        "actuelle": round(cote_actuelle, 3),
+        "age_min": age_min,
+    }
+
+
+def filtrer_candidats_line_movement_nba(game_id, candidats, home, away, gp_moyen=None):
+    """Bloque un candidat contre un steam Pinnacle ; log le move même sans filtre."""
+    global _line_move_logue_nba
+    if not candidats:
+        return candidats
+    if not _line_move_logue_nba:
+        _line_move_logue_nba = True
+        log_nba(
+            f"📉 Line movement NBA — actif={NBA_LINE_MOVE_ACTIF} ref ≥{NBA_LINE_MIN_AGE_MIN:g} min, "
+            f"block ≥{NBA_LINE_STEAM_BLOCK_PCT:.1%} contre"
+        )
+    if not NBA_LINE_MOVE_ACTIF:
+        for cand in candidats:
+            cand["steam"] = evaluer_steam_movement_nba(game_id, cand, home, away)
+        return candidats
+    edge_min_steam_pct = _edge_minimum_dynamique_nba(gp_moyen) * 100 + NBA_LINE_STEAM_EDGE_EXTRA * 100
+    filtres = []
+    for cand in candidats:
+        steam = evaluer_steam_movement_nba(game_id, cand, home, away)
+        cand["steam"] = steam
+        move = steam["move_pct"]
+        if steam.get("avec_nous") and abs(move) >= NBA_LINE_STEAM_WARN_PCT:
+            log_nba(
+                f"📈 Steam avec nous — {cand['type']} {move:+.1%} "
+                f"({steam.get('reference')}→{steam.get('actuelle')}, {steam['age_min']} min)"
+            )
+        if move >= NBA_LINE_STEAM_BLOCK_PCT:
+            log_nba(
+                f"🚫 Steam block — {cand['type']} {move:+.1%} contre nous "
+                f"({steam.get('reference')}→{steam.get('actuelle')})"
+            )
+            continue
+        if steam["contre_nous"] and cand.get("inv") and cand["inv"]["edge"] < edge_min_steam_pct:
+            log_nba(
+                f"🚫 Steam edge insuffisant — {cand['type']} {move:+.1%} contre "
+                f"(edge {cand['inv']['edge']:.1f}% < {edge_min_steam_pct:.1f}%)"
+            )
+            continue
+        if steam["contre_nous"]:
+            log_nba(
+                f"⚠️ Steam contre mais edge OK — {cand['type']} {move:+.1%} "
+                f"(edge {cand['inv']['edge']:.1f}%)"
+            )
+        filtres.append(cand)
+    return filtres
+
+
+def _alerte_ops_nba(cle, message, cooldown_h=6.0):
+    now = datetime.now(timezone.utc)
+    last = _watchdog_ops_last_nba.get(cle)
+    if last and (now - last).total_seconds() < cooldown_h * 3600:
+        log_nba(f"🩺 OPS {cle}: {message}")
+        return
+    _watchdog_ops_last_nba[cle] = now
+    log_nba(f"🩺 OPS {cle}: {message}", level="warning")
+    envoyer_alerte_systeme_nba(f"🩺 **OPS NBA** — {message}")
+
+
+def fetch_kalshi_nba_readonly():
+    """Collecteur Kalshi lecture seule — aucun pari. Retourne une liste de marchés."""
+    if not NBA_KALSHI_ACTIF:
+        return []
+    url = "https://api.elections.kalshi.com/trade-api/v2/markets"
+    try:
+        r = requests.get(
+            url,
+            params={"series_ticker": NBA_KALSHI_SERIE, "status": "open", "limit": 200},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            log_nba(f"ℹ️ Kalshi lecture seule HTTP {r.status_code} — skip comparaison", level="warning")
+            return []
+        markets = (r.json() or {}).get("markets") or []
+        out = []
+        for mk in markets:
+            yes = mk.get("yes_bid") or mk.get("last_price") or mk.get("yes_ask")
+            try:
+                yes_p = float(yes) / (100.0 if float(yes) > 1.5 else 1.0)
+            except (TypeError, ValueError):
+                yes_p = None
+            out.append({
+                "ticker": mk.get("ticker"),
+                "title": mk.get("title") or mk.get("subtitle") or "",
+                "yes_prob": yes_p,
+            })
+        if not out:
+            log_nba("ℹ️ Kalshi lecture seule : 0 marché NBA ouvert (série vide ou hors saison).")
+        return out
+    except Exception as e:
+        log_nba(f"ℹ️ Kalshi lecture seule indisponible : {e}", level="warning")
+        return []
+
+
+def comparer_kalshi_pinnacle_nba(matchs, odds_cache, kalshi_markets):
+    """Log Kalshi vs Pinnacle vs modèle — observation uniquement."""
+    if not NBA_KALSHI_ACTIF or not kalshi_markets or not matchs:
+        return
+    rows = []
+    for m in matchs:
+        home, away = m.get("domicile"), m.get("exterieur")
+        cotes = get_odds_for_match_nba(home, away, odds_cache) if home and away else None
+        if not cotes:
+            continue
+        p_nv_h, p_nv_a = proba_no_vig_shin_2way(cotes.get("cote_1"), cotes.get("cote_2"))
+        blob = " ".join(
+            str(x.get("title") or "") + " " + str(x.get("ticker") or "") for x in kalshi_markets
+        ).upper()
+        hit = None
+        for mk in kalshi_markets:
+            title = f"{mk.get('title') or ''} {mk.get('ticker') or ''}".upper()
+            home_name = NBA_TEAMS_MAPPING.get(home, home).upper()
+            away_name = NBA_TEAMS_MAPPING.get(away, away).upper()
+            if home in title or home_name.split()[-1] in title:
+                if away in title or away_name.split()[-1] in title or True:
+                    hit = mk
+                    break
+        rows.append({
+            "home": home, "away": away,
+            "pinnacle_nv_home": p_nv_h,
+            "kalshi_yes": None if not hit else hit.get("yes_prob"),
+            "kalshi_ticker": None if not hit else hit.get("ticker"),
+        })
+        if hit and hit.get("yes_prob") is not None and p_nv_h is not None:
+            log_nba(
+                f"📚 Kalshi vs Pinnacle {away}@{home} : Kalshi {hit['yes_prob']:.1%} / "
+                f"Pinnacle NV home {p_nv_h:.1%} (lecture seule)"
+            )
+    try:
+        os.makedirs(NBA_DATA_DIR, exist_ok=True)
+        with open(FICHIER_KALSHI_COMPARE_NBA, "w", encoding="utf-8") as f:
+            json.dump({"ts": datetime.now(timezone.utc).isoformat(), "rows": rows}, f)
+    except OSError:
+        pass
+
+
+def watchdog_cycle_nba(matchs, cycle_stats):
+    """Santé cycle : cache PIT, B2B, mu total, Brier/CLV rolling."""
+    if not NBA_WATCHDOG_ACTIF:
+        return
+    season_str = _nba_season_str(NBA_SEASON)
+    cache_path = os.path.join(NBA_DATA_DIR, f"team_game_logs_{season_str}_base.json")
+    if os.path.isfile(cache_path):
+        age_h = (time.time() - os.path.getmtime(cache_path)) / 3600.0
+        if age_h > NBA_PIT_CACHE_JOURS * 24 + 6:
+            _alerte_ops_nba("pit_stale", f"cache PIT périmé ({age_h:.0f} h) — {cache_path}")
+    else:
+        _alerte_ops_nba("pit_missing", f"cache PIT absent : {cache_path}")
+
+    n_b2b = int(cycle_stats.get("n_b2b") or 0)
+    n_scored = int(cycle_stats.get("n_scored") or 0)
+    if n_scored >= 4 and n_b2b == 0:
+        # ~26% des matchs live étaient B2B ; 0 sur une slate scorée est suspect
+        _alerte_ops_nba("b2b_zero", f"0 B2B détecté sur {n_scored} match(s) scorés — vérifier dates UTC/schedule")
+
+    mus = cycle_stats.get("mu_totaux") or []
+    if mus:
+        mu_moy = sum(mus) / len(mus)
+        if abs(mu_moy - 226.0) > 12:
+            _alerte_ops_nba("mu_total", f"mu total moyen {mu_moy:.1f} loin de ~226 (n={len(mus)})")
+
+    rows = [r for r in _lire_journal_nba() if r.get("Statut") in ("GAGNÉ", "PERDU")]
+    if len(rows) >= 30:
+        recent = rows[-80:]
+        brier_m = brier_c = 0.0
+        n_c = 0
+        n_clv = 0
+        for r in recent:
+            try:
+                p = 1.0 / float(r.get("Vraie_Cote_Bot") or 0)
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+            y = 1.0 if r.get("Statut") == "GAGNÉ" else 0.0
+            brier_m += (p - y) ** 2
+            n_c += 1
+            if str(r.get("CLV_OK") or "").upper() == "OUI":
+                n_clv += 1
+                try:
+                    pc = 1.0 / float(r.get("Cote_CLV") or 0)
+                    brier_c += (pc - y) ** 2
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+        if n_c:
+            bm = brier_m / n_c
+            cov = n_clv / max(len(recent), 1)
+            msg = (
+                f"calibration récente : Brier modèle {bm:.3f} (n={n_c}) vs "
+                f"Brier close {((brier_c / n_clv) if n_clv else float('nan')):.3f}, "
+                f"CLV coverage {cov:.0%} — le modèle est moins bon que la clôture, "
+                f"ce n'est pas une panne de cache"
+            )
+            if n_clv >= 15:
+                bc = brier_c / n_clv
+                if bm > bc + 0.02:
+                    _alerte_ops_nba("brier_close", msg, cooldown_h=24.0)
+                    return
+            log_nba(f"🩺 Watchdog : {msg}")
+            if cov < 0.5:
+                _alerte_ops_nba("clv_cov", f"CLV coverage rolling {cov:.0%} < 50%")
+
+
+def _ligne_principale_spread_nba(cotes):
+    spreads = (cotes or {}).get("spreads") or {}
+    if not spreads:
+        return None
+    # Ligne dont les cotes sont les plus proches de 1.91
+    best, best_gap = None, 9e9
+    for ligne, prix in spreads.items():
+        try:
+            gap = abs(float(prix.get("home") or 0) - 1.91) + abs(float(prix.get("away") or 0) - 1.91)
+        except (TypeError, ValueError):
+            continue
+        if gap < best_gap:
+            best, best_gap = ligne, gap
+    return best
+
+
+def _ligne_principale_total_nba(cotes):
+    totals = (cotes or {}).get("totals") or {}
+    if not totals:
+        return None
+    best, best_gap = None, 9e9
+    for ligne, prix in totals.items():
+        try:
+            gap = abs(float(prix.get("over") or 0) - 1.91) + abs(float(prix.get("under") or 0) - 1.91)
+        except (TypeError, ValueError):
+            continue
+        if gap < best_gap:
+            best, best_gap = ligne, gap
+    return best
 
 
 def run_sniper_nba():
@@ -4028,11 +5241,20 @@ def run_sniper_nba():
     if NBA_ODDS_INCLUDE_PRESEASON:
         log_nba("🏀 Odds présaison inclus (basketball_nba_preseason) — smoke paper avant tip-off régulière.")
     if NBA_TOUS_CANDIDATS_ACTIF:
-        log_nba("📚 Paper multi-marchés — au plus 1 pari / marché / match (meilleur edge ML, SPREAD, TOTAL).")
+        log_nba("📚 Paper multi-marchés — au plus 1 pari / marché / match (meilleur edge SPREAD, TOTAL).")
     else:
         log_nba("📚 Mode max-edge — 1 seul pari par match.")
     cap_label = f"{NBA_MISE_MAX_PCT}% bankroll" if NBA_MISE_MAX_PCT > 0 else "Kelly pur (pas de cap %)"
     log_nba(f"💶 Cap mise : {cap_label} | journal → {FICHIER_JOURNAL_NBA}")
+    if NBA_ML_DEMANDE_IGNORE:
+        log_nba("ℹ️ NBA_MARCHES_ACTIFS contenait ML — ignoré (moneyline abandonné, redondant avec l'handicap).")
+    log_nba("🎯 Moneyline abandonné — analyse et paris : handicap asiatique + over/under.")
+    if NBA_FICHE_ACTIF:
+        log_nba(f"🖼️ Fiches projection actives → {FICHIER_PROJECTIONS_NBA}")
+    if NBA_SIM_ACTIF and numpy_disponible():
+        log_nba(f"🎲 Simulations NBA actives — {NBA_SIM_N:,} tirages / match (scores entiers + prolongation).")
+    elif NBA_SIM_ACTIF:
+        log_nba("⚠️ NBA_SIM_ACTIF mais numpy absent — probas formule.", level="warning")
     log_nba(
         f"🎯 Marchés actifs : {', '.join(sorted(NBA_MARCHES_ACTIFS)) or 'aucun'} | "
         f"edge min {NBA_EDGE_MIN:.0%}"
@@ -4061,12 +5283,18 @@ def run_sniper_nba():
         log_nba(" ".join(parts))
     if NBA_ABSENCES_ACTIF:
         log_nba(
-            f"🩹 Proxy absences actif — Out/Doubtful (MPG≥{NBA_STAR_MIN_MPG:g}) "
-            f"ajustent mu ; Questionable poids {NBA_ABSENCE_QUESTIONABLE_WEIGHT:.0%}. "
-            f"Rôle joueur = blend N/N-1/présaison"
-            f"{'+SPS' if NBA_PLAYER_SPS_ACTIF else ''} "
-            f"(plein à {NBA_PLAYER_BLEND_GP_PLEIN:g} GP)."
+            f"🩹 Absences v2 — scale {NBA_STAR_IMPACT_SCALE:g}, opp share {NBA_ABSENCE_OPP_SHARE:.0%}, "
+            f"Out/Doubtful (MPG≥{NBA_STAR_MIN_MPG:g}), Questionable {NBA_ABSENCE_QUESTIONABLE_WEIGHT:.0%}. "
+            f"TOTAL skip si |Δμ total| > {NBA_TOTAL_SKIP_ABS_PTS:g} pts."
         )
+    else:
+        log_nba("🩹 Absences désactivées (shadow) — mu ratings seulement.")
+    log_nba(
+        f"🛡️ Gardes paper — edge max {NBA_EDGE_MAX:.0%}, trust modèle "
+        f"{NBA_MODEL_TRUST_MIN:.0%}→{NBA_MODEL_TRUST_MAX:.0%}, "
+        f"no-vig={'oui' if NBA_EDGE_NOVIG else 'non'}, "
+        f"1 marché/match={'non' if NBA_TOUS_CANDIDATS_ACTIF else 'oui'}."
+    )
 
     while True:
         try:
@@ -4081,12 +5309,18 @@ def run_sniper_nba():
             nb_attente = compter_paris_en_attente_nba()
             log_nba(f"🕵️ Tracking CLV ({nb_attente} pari(s) en attente)...")
             traquer_et_actualiser_clv_nba(odds_cache=odds_cache, etats_index=etats_idx)
+            _maj_suivi_skips_nba(odds_cache=odds_cache)
 
             bankroll_actuelle = calculer_bankroll_dynamique_nba()
             log_nba(f"💰 Capital Dynamique Disponible : {bankroll_actuelle} €")
 
             matchs = get_nba_games_today(odds_cache=odds_cache)
             opportunites = []
+            cycle_stats = {"n_scored": 0, "n_b2b": 0, "mu_totaux": []}
+            fiches_cycle = []
+            enregistrer_snapshots_cotes_nba(matchs, odds_cache)
+            kalshi_mkts = fetch_kalshi_nba_readonly() if matchs else []
+            comparer_kalshi_pinnacle_nba(matchs, odds_cache, kalshi_mkts)
             # Ne pas spammer stats.nba.com (timeouts PA) s'il n'y a rien à scorer
             player_stats = None
             if NBA_ABSENCES_ACTIF and matchs:
@@ -4112,7 +5346,8 @@ def run_sniper_nba():
                     home, away, date_utc=m.get("date_utc"), rotowire_cache=rw_cache,
                 )
                 lineups_ok = lineups_sont_confirmes_nba(lineup_info, tip_utc)
-                if NBA_ATTENDRE_LINEUPS_CONFIRMES and not lineups_ok:
+                attente_lineups = NBA_ATTENDRE_LINEUPS_CONFIRMES and not lineups_ok
+                if attente_lineups:
                     n_attente_lineups += 1
                     mins = (
                         (tip_utc - datetime.now(timezone.utc)).total_seconds() / 60.0
@@ -4126,34 +5361,100 @@ def run_sniper_nba():
                         f"{lineup_info.get('starters_home')}, "
                         f"tip−{mins:.0f} min) — skip"
                     )
-                    continue
 
                 cotes_match = get_odds_for_match_nba(home, away, odds_cache, log_si_absent=True)
                 if not cotes_match:
                     continue
 
                 date_ref = (m.get("date_utc") or datetime.now(timezone.utc).isoformat())[:10]
+                if not m.get("date_utc"):
+                    log_nba(
+                        f"⚠️ date_utc manquant pour {away} @ {home} — repli date UTC du jour, B2B suspect.",
+                        level="warning",
+                    )
                 lignes_spread = list(cotes_match.get("spreads", {}).keys())
                 lignes_total = list(cotes_match.get("totals", {}).keys())
                 probas = calculer_probabilites_match_nba(
                     home, away, date_ref, lignes_spread=lignes_spread, lignes_total=lignes_total,
                 )
+                mu_home_raw, mu_away_raw = probas.get("mu_home"), probas.get("mu_away")
                 d_mu_h, d_mu_a, abs_detail = calculer_impact_absences_nba(
                     home, away, lineup_info.get("absences") or {}, player_stats=player_stats,
                 )
                 if abs_detail:
-                    log_nba(f"🩹 Absences {away} @ {home} : {abs_detail} (Δμ H{d_mu_h:+.1f}/A{d_mu_a:+.1f})")
+                    log_nba(
+                        f"🩹 Absences {away} @ {home} : {abs_detail} (Δμ H{d_mu_h:+.1f}/A{d_mu_a:+.1f}) "
+                        f"| mu brut {mu_away_raw:.1f}-{mu_home_raw:.1f}"
+                    )
                     probas = ajuster_probas_apres_absences_nba(
                         probas, d_mu_h, d_mu_a, lignes_spread=lignes_spread, lignes_total=lignes_total,
                     )
+                    log_nba(
+                        f"   mu après absences {probas.get('mu_away'):.1f}-{probas.get('mu_home'):.1f} "
+                        f"(Δtotal {probas.get('delta_total_absences', 0):+.1f})"
+                    )
+                if abs(float(probas.get("delta_total_absences") or 0.0)) > NBA_TOTAL_SKIP_ABS_PTS:
+                    log_nba(
+                        f"⏭️ TOTAL skip absences — {away} @ {home} "
+                        f"|Δμ total|={abs(float(probas.get('delta_total_absences') or 0)):.1f} pts"
+                    )
+
+                cycle_stats["n_scored"] += 1
+                if probas.get("home_b2b") or probas.get("away_b2b"):
+                    cycle_stats["n_b2b"] += 1
+                cycle_stats["mu_totaux"].append(float(probas.get("mu_home") or 0) + float(probas.get("mu_away") or 0))
+                log_nba(
+                    f"📋 {away} @ {home} B2B ext/dom="
+                    f"{'OUI' if probas.get('away_b2b') else 'NON'}/"
+                    f"{'OUI' if probas.get('home_b2b') else 'NON'} "
+                    f"repos {probas.get('away_rest_jours')}/{probas.get('home_rest_jours')} "
+                    f"μ {probas.get('mu_away'):.1f}-{probas.get('mu_home'):.1f} "
+                    f"ligne T {_ligne_principale_total_nba(cotes_match)} "
+                    f"S {_ligne_principale_spread_nba(cotes_match)}"
+                )
+
+                if NBA_FICHE_ACTIF:
+                    try:
+                        fiches_cycle.append(construire_fiche_nba(
+                            home=home,
+                            away=away,
+                            probas=probas,
+                            ligne_spread=_ligne_principale_spread_nba(cotes_match),
+                            ligne_total=_ligne_principale_total_nba(cotes_match),
+                            meta={
+                                "game_id": m.get("game_id"),
+                                "date_utc": m.get("date_utc"),
+                                "lineups_confirmes": bool(lineups_ok),
+                                "attente_lineups": bool(attente_lineups),
+                                "absences": abs_detail or "",
+                                "b2b_home": bool(probas.get("home_b2b")),
+                                "b2b_away": bool(probas.get("away_b2b")),
+                            },
+                        ))
+                    except (TypeError, ValueError, KeyError) as e:
+                        log_nba(f"⚠️ Fiche projection {away} @ {home} : {e}", level="warning")
 
                 gp_moyen = (probas["rating_home"].get("gp", 0) + probas["rating_away"].get("gp", 0)) / 2.0
-                probas_shrink = shrink_probabilites_vers_marche_nba(probas, cotes_match, gp_moyen)
+                probas_cal = calibrer_probabilites_platt_nba(probas)
+                probas_shrink = shrink_probabilites_vers_marche_nba(probas_cal, cotes_match, gp_moyen)
 
                 candidats = _construire_candidats_pari_nba(
                     {"home": home, "away": away}, probas_shrink, cotes_match, bankroll_actuelle, gp_moyen,
                 )
-                paris_retenus = _selectionner_paris_nba(candidats)
+                candidats = filtrer_candidats_line_movement_nba(
+                    m.get("game_id"), candidats, home, away, gp_moyen=gp_moyen,
+                )
+                paris_retenus = [] if attente_lineups else _selectionner_paris_nba(candidats)
+                raison_skip = "LINEUPS" if attente_lineups else "SELECTION"
+                _journaliser_ecartes_nba(
+                    {"home": home, "away": away, "game_id": m.get("game_id"), "date_utc": m.get("date_utc")},
+                    probas_shrink, cotes_match,
+                    [p.get("type") for p in paris_retenus],
+                    raison_skip,
+                    candidat_types=[c.get("type") for c in candidats],
+                )
+                if attente_lineups:
+                    continue
                 if not paris_retenus:
                     log_nba(
                         f"— Pas d'edge ≥ {_edge_minimum_dynamique_nba(gp_moyen):.0%} "
@@ -4173,16 +5474,33 @@ def run_sniper_nba():
                     opportunites.append({
                         "home": home, "away": away, "id_match": id_journal,
                         "id_dedup": _cle_dedup_marche_nba(m["game_id"], marche),
+                        "date_utc": m.get("date_utc"),
                         "best_pari": pari,
                         "mu_home": probas.get("mu_home"), "mu_away": probas.get("mu_away"),
-                        "home_b2b": probas.get("home_b2b", False), "away_b2b": probas.get("away_b2b", False),
+                        "mu_home_raw": mu_home_raw, "mu_away_raw": mu_away_raw,
+                        "home_b2b": bool(probas.get("home_b2b", False)),
+                        "away_b2b": bool(probas.get("away_b2b", False)),
                         "lineups_confirmes": lineups_ok,
                         "impact_abs_home": d_mu_h, "impact_abs_away": d_mu_a,
                         "absences_detail": abs_detail,
+                        "ligne_spread": _ligne_principale_spread_nba(cotes_match),
+                        "ligne_total": _ligne_principale_total_nba(cotes_match),
+                        "move_pct": (pari.get("steam") or {}).get("move_pct"),
                     })
 
             for opp in opportunites:
                 _executer_opportunite_nba(opp)
+
+            publier_projections_nba(fiches_cycle)
+            watchdog_cycle_nba(matchs, cycle_stats)
+            log_nba(
+                f"🩺 Cycle : scorés={cycle_stats['n_scored']} B2B={cycle_stats['n_b2b']} "
+                f"mu_tot_moy="
+                + (
+                    f"{(sum(cycle_stats['mu_totaux']) / len(cycle_stats['mu_totaux'])):.1f}"
+                    if cycle_stats["mu_totaux"] else "—"
+                )
+            )
 
             # Poll plus souvent : tip proche (CLV) ou lineups encore manquants
             sleep_s = 900.0

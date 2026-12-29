@@ -1,0 +1,43 @@
+{
+  "source": "Tickets SEC2026 gagnes/perdus. p = edge journalise + 1/cote.",
+  "methode": "Platt : sigmoid(a + b * logit(p))",
+  "limite": "Ajuste sur les tickets deja selectionnes en 2026. Le test hors echantillon est la saison 2027.",
+  "FG_ML": {
+    "a": -0.327415,
+    "b": 0.795937,
+    "n": 1080,
+    "p_moy_brute": 0.5513,
+    "p_moy_calib": 0.4611,
+    "wr": 0.4611,
+    "brier_brut": 0.2525,
+    "brier_calib": 0.2442,
+    "holdout": {
+      "coupe": "2026-07-30",
+      "n_train": 648,
+      "n_test": 432,
+      "brier_test_brut": 0.251,
+      "brier_test_calib": 0.2415,
+      "p_test_calib": 0.4681,
+      "wr_test": 0.419
+    }
+  },
+  "F5_OU": {
+    "a": 0.092118,
+    "b": 0.229018,
+    "n": 490,
+    "p_moy_brute": 0.6261,
+    "p_moy_calib": 0.5531,
+    "wr": 0.5531,
+    "brier_brut": 0.2542,
+    "brier_calib": 0.2469,
+    "holdout": {
+      "coupe": "2026-07-27",
+      "n_train": 296,
+      "n_test": 194,
+      "brier_test_brut": 0.2584,
+      "brier_test_calib": 0.2501,
+      "p_test_calib": 0.5641,
+      "wr_test": 0.5309
+    }
+  }
+}

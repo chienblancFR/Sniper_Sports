@@ -697,3 +697,10 @@ if not df_termines.empty:
     )
 else:
     st.write("Aucun pari terminé pour le moment.")
+
+from skips_journal import afficher_section_skips
+afficher_section_skips(
+    "journal_skips_nhl.csv",
+    url="https://chienblanc.pythonanywhere.com/data/journal_skips_nhl.csv",
+    titre="NHL — opportunités écartées",
+)

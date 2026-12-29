@@ -80,6 +80,13 @@ def _type_pari(pari: str) -> str:
     return "Moneyline"
 
 
+def _score_journal(df: pd.DataFrame, mtime: float) -> tuple:
+    n_attente = 0
+    if "Result" in df.columns:
+        n_attente = int(df["Result"].astype(str).str.contains("ATTENTE|PENDING|OPEN", case=False, na=False).sum())
+    return (len(df), n_attente, mtime)
+
+
 def _charger_csv(url: str, fichier: str, env_key: str) -> tuple[pd.DataFrame, str]:
     candidats = []
     if os.environ.get(env_key):
@@ -90,16 +97,33 @@ def _charger_csv(url: str, fichier: str, env_key: str) -> tuple[pd.DataFrame, st
         Path.home() / fichier,
         Path("/home/chienblanc/data") / fichier,
     ])
+    best_df, best_src, best_score = None, None, (-1, -1, -1.0)
+    vus = set()
     for path in candidats:
-        if path.is_file():
-            df = pd.read_csv(path)
-            if not df.empty:
-                return df, f"fichier · {path} ({len(df)} lignes)"
+        if path in vus or not path.is_file():
+            continue
+        vus.add(path)
+        df = pd.read_csv(path)
+        if df.empty:
+            continue
+        score = _score_journal(df, path.stat().st_mtime)
+        if score > best_score:
+            best_df, best_src, best_score = df, f"fichier · {path} ({len(df)} lignes)", score
 
-    r = requests.get(url, timeout=30)
-    r.raise_for_status()
-    df = pd.read_csv(StringIO(r.text))
-    return df, f"URL · {url} ({len(df)} lignes)"
+    try:
+        r = requests.get(url, timeout=30)
+        r.raise_for_status()
+        df = pd.read_csv(StringIO(r.text))
+        if not df.empty:
+            score = _score_journal(df, 0.0)
+            if score > best_score:
+                best_df, best_src = df, f"URL · {url} ({len(df)} lignes)"
+    except Exception:
+        if best_df is None:
+            raise
+    if best_df is None:
+        raise SystemExit(f"Journal introuvable : {fichier}")
+    return best_df, best_src
 
 
 def _enrichir(df: pd.DataFrame, segment: str) -> pd.DataFrame:
@@ -143,17 +167,25 @@ def _max_dd(profits: pd.Series, capital: float) -> float:
     return float(dd.max() * 100) if dd.notna().any() else 0.0
 
 
-def _brier(term: pd.DataFrame) -> float | None:
-    """Brier = mean (p_model - y)^2 avec p_model = Edge%/100 + 1/Cote."""
-    if term.empty or "Edge_Pct" not in term.columns or "Cote" not in term.columns:
-        return None
+def _p_modele(term: pd.DataFrame) -> pd.Series:
+    """Même règle que le dashboard : Edge + 1/cote, P_Modele seulement s'il colle à 0.02."""
     edge = pd.to_numeric(term["Edge_Pct"], errors="coerce")
     cote = pd.to_numeric(term["Cote"], errors="coerce")
     p = (edge / 100.0) + (1.0 / cote)
     if "P_Modele" in term.columns:
-        p = pd.to_numeric(term["P_Modele"], errors="coerce").fillna(p)
+        p_journal = pd.to_numeric(term["P_Modele"], errors="coerce")
+        proche = p_journal.notna() & ((p_journal - p).abs() <= 0.02)
+        p = p.where(~proche, p_journal)
+    return p
+
+
+def _brier(term: pd.DataFrame) -> float | None:
+    """Brier = mean (p_model - y)^2 avec p_model = Edge%/100 + 1/Cote."""
+    if term.empty or "Edge_Pct" not in term.columns or "Cote" not in term.columns:
+        return None
+    p = _p_modele(term)
     y = (term["ResultN"] == "GAGNE").astype(float)
-    ok = p.between(0.05, 0.95) & cote.notna() & edge.notna()
+    ok = p.between(0.05, 0.95) & term["Cote"].notna() & term["Edge_Pct"].notna()
     if not ok.any():
         return None
     return float(((p[ok] - y[ok]) ** 2).mean())
@@ -172,14 +204,16 @@ def _kpi(df: pd.DataFrame) -> dict:
     brier = _brier(term)
     p_moy = None
     gap_pp = None
+    wr_cal_pct = None
+    n_cal = 0
     if not term.empty and term["Edge_Pct"].notna().any():
-        edge = pd.to_numeric(term["Edge_Pct"], errors="coerce")
-        cote = pd.to_numeric(term["Cote"], errors="coerce")
-        p = (edge / 100.0) + (1.0 / cote)
+        p = _p_modele(term)
         ok = p.between(0.05, 0.95)
         if ok.any():
+            n_cal = int(ok.sum())
             p_moy = float(p[ok].mean())
             wr = float((term.loc[ok, "ResultN"] == "GAGNE").mean())
+            wr_cal_pct = wr * 100
             gap_pp = (wr - p_moy) * 100
     return {
         "n_total": len(df),
@@ -197,6 +231,8 @@ def _kpi(df: pd.DataFrame) -> dict:
         "brier": brier,
         "p_moy": p_moy,
         "gap_pp": gap_pp,
+        "wr_cal_pct": wr_cal_pct,
+        "n_cal": n_cal,
         "max_dd_pct": _max_dd(term.sort_values("Date")["P&L"], CAPITAL_INITIAL),
         "capital": CAPITAL_INITIAL + pl,
     }
@@ -243,7 +279,7 @@ def _fmt_kpi(k: dict) -> str:
         f"N={k['n_term']} (void {k['n_void']}, pending {k['n_pending']}) | "
         f"P&L {k['pl']:+.2f} U | ROI {k['roi_pct']:+.2f}% | WR {k['wr_pct']:.1f}% | "
         f"CLV {clv} (pos {clv_pos}, n={k['n_clv']}) | Edge moy {edge} | "
-        f"Brier {brier} (gap {gap}) | "
+        f"Brier {brier} (gap calibration {gap}) | "
         f"MaxDD {k['max_dd_pct']:.1f}% | Capital {k['capital']:.2f} U"
     )
 
@@ -308,16 +344,16 @@ def generer_rapport(df: pd.DataFrame, saison_fin: str, sources: list[str]) -> st
     if k_all_b.get("brier") is not None:
         lines.append(
             f"Global : Brier {k_all_b['brier']:.4f} | "
-            f"p_moy {k_all_b['p_moy']*100:.1f}% | WR {k_all_b['wr_pct']:.1f}% | "
-            f"gap {k_all_b['gap_pp']:+.1f} pp"
+            f"p_moy {k_all_b['p_moy']*100:.1f}% | WR calibration {k_all_b['wr_cal_pct']:.1f}% | "
+            f"gap {k_all_b['gap_pp']:+.1f} pp | N calibration={k_all_b['n_cal']}"
         )
     for cat, _v, k in verdicts:
         if k.get("brier") is None:
             continue
         lines.append(
             f"  {cat:<28} Brier {k['brier']:.4f} | "
-            f"p_moy {k['p_moy']*100:.1f}% | WR {k['wr_pct']:.1f}% | "
-            f"gap {k['gap_pp']:+.1f} pp | N={k['n_term']}"
+            f"p_moy {k['p_moy']*100:.1f}% | WR calibration {k['wr_cal_pct']:.1f}% | "
+            f"gap {k['gap_pp']:+.1f} pp | N calibration={k['n_cal']}"
         )
 
     lines.append("\n## 3c. CLV PAR TYPE DE MARCHÉ")

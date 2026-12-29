@@ -239,6 +239,9 @@ def get_sigma_team(team: str | None = None) -> float:
 
 
 def get_rho_scores() -> float:
+    override = os.environ.get("NBA_RHO_SCORES_OVERRIDE", "").strip()
+    if override:
+        return float(override)
     g = _global_entry()
     return float(g["rho_scores"]) if "rho_scores" in g else RHO_SCORES_DEFAULT
 

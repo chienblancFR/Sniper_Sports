@@ -1,0 +1,267 @@
+{
+  "db": "backtest_nhl.db",
+  "n_games": 5799,
+  "seasons": [
+    2023,
+    2024,
+    2025,
+    2026
+  ],
+  "holdout_season": 2026,
+  "k_candidates": [
+    40,
+    50,
+    60,
+    80,
+    100,
+    120,
+    150,
+    200
+  ],
+  "min_season_gp": 1,
+  "hist_lookback_seasons": "all_prior",
+  "lines": {
+    "5.5": {
+      "line": 5.5,
+      "holdout_season": 2026,
+      "candidates": [
+        {
+          "K": 40,
+          "train_n": 5612,
+          "train_brier": 0.249072,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246586,
+          "holdout_base_rate": 0.4281
+        },
+        {
+          "K": 50,
+          "train_n": 5612,
+          "train_brier": 0.249112,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246412,
+          "holdout_base_rate": 0.4281
+        },
+        {
+          "K": 60,
+          "train_n": 5612,
+          "train_brier": 0.249191,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246301,
+          "holdout_base_rate": 0.4281
+        },
+        {
+          "K": 80,
+          "train_n": 5612,
+          "train_brier": 0.249389,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246182,
+          "holdout_base_rate": 0.4281
+        },
+        {
+          "K": 100,
+          "train_n": 5612,
+          "train_brier": 0.249592,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246129,
+          "holdout_base_rate": 0.4281
+        },
+        {
+          "K": 120,
+          "train_n": 5612,
+          "train_brier": 0.24978,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246108,
+          "holdout_base_rate": 0.4281
+        },
+        {
+          "K": 150,
+          "train_n": 5612,
+          "train_brier": 0.250028,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246103,
+          "holdout_base_rate": 0.4281
+        },
+        {
+          "K": 200,
+          "train_n": 5612,
+          "train_brier": 0.250355,
+          "holdout_n": 2831,
+          "holdout_brier": 0.246123,
+          "holdout_base_rate": 0.4281
+        }
+      ],
+      "best_K": 150,
+      "best_holdout_brier": 0.246103,
+      "baselines_holdout": {
+        "n": 2831,
+        "pure_season_brier": 0.258793,
+        "pure_hist_brier": 0.246475,
+        "base_rate": 0.4281,
+        "base_rate_brier": 0.244833
+      }
+    },
+    "6.5": {
+      "line": 6.5,
+      "holdout_season": 2026,
+      "candidates": [
+        {
+          "K": 40,
+          "train_n": 5612,
+          "train_brier": 0.248605,
+          "holdout_n": 2831,
+          "holdout_brier": 0.24994,
+          "holdout_base_rate": 0.5373
+        },
+        {
+          "K": 50,
+          "train_n": 5612,
+          "train_brier": 0.248647,
+          "holdout_n": 2831,
+          "holdout_brier": 0.249803,
+          "holdout_base_rate": 0.5373
+        },
+        {
+          "K": 60,
+          "train_n": 5612,
+          "train_brier": 0.248729,
+          "holdout_n": 2831,
+          "holdout_brier": 0.249726,
+          "holdout_base_rate": 0.5373
+        },
+        {
+          "K": 80,
+          "train_n": 5612,
+          "train_brier": 0.248931,
+          "holdout_n": 2831,
+          "holdout_brier": 0.249663,
+          "holdout_base_rate": 0.5373
+        },
+        {
+          "K": 100,
+          "train_n": 5612,
+          "train_brier": 0.249138,
+          "holdout_n": 2831,
+          "holdout_brier": 0.249657,
+          "holdout_base_rate": 0.5373
+        },
+        {
+          "K": 120,
+          "train_n": 5612,
+          "train_brier": 0.249329,
+          "holdout_n": 2831,
+          "holdout_brier": 0.249674,
+          "holdout_base_rate": 0.5373
+        },
+        {
+          "K": 150,
+          "train_n": 5612,
+          "train_brier": 0.249579,
+          "holdout_n": 2831,
+          "holdout_brier": 0.249716,
+          "holdout_base_rate": 0.5373
+        },
+        {
+          "K": 200,
+          "train_n": 5612,
+          "train_brier": 0.249909,
+          "holdout_n": 2831,
+          "holdout_brier": 0.249792,
+          "holdout_base_rate": 0.5373
+        }
+      ],
+      "best_K": 100,
+      "best_holdout_brier": 0.249657,
+      "baselines_holdout": {
+        "n": 2831,
+        "pure_season_brier": 0.26172,
+        "pure_hist_brier": 0.250426,
+        "base_rate": 0.5373,
+        "base_rate_brier": 0.248611
+      }
+    },
+    "7.5": {
+      "line": 7.5,
+      "holdout_season": 2026,
+      "candidates": [
+        {
+          "K": 40,
+          "train_n": 5612,
+          "train_brier": 0.18738,
+          "holdout_n": 2831,
+          "holdout_brier": 0.187317,
+          "holdout_base_rate": 0.7527
+        },
+        {
+          "K": 50,
+          "train_n": 5612,
+          "train_brier": 0.187417,
+          "holdout_n": 2831,
+          "holdout_brier": 0.187116,
+          "holdout_base_rate": 0.7527
+        },
+        {
+          "K": 60,
+          "train_n": 5612,
+          "train_brier": 0.187483,
+          "holdout_n": 2831,
+          "holdout_brier": 0.186974,
+          "holdout_base_rate": 0.7527
+        },
+        {
+          "K": 80,
+          "train_n": 5612,
+          "train_brier": 0.187643,
+          "holdout_n": 2831,
+          "holdout_brier": 0.186789,
+          "holdout_base_rate": 0.7527
+        },
+        {
+          "K": 100,
+          "train_n": 5612,
+          "train_brier": 0.187804,
+          "holdout_n": 2831,
+          "holdout_brier": 0.186675,
+          "holdout_base_rate": 0.7527
+        },
+        {
+          "K": 120,
+          "train_n": 5612,
+          "train_brier": 0.187952,
+          "holdout_n": 2831,
+          "holdout_brier": 0.1866,
+          "holdout_base_rate": 0.7527
+        },
+        {
+          "K": 150,
+          "train_n": 5612,
+          "train_brier": 0.188145,
+          "holdout_n": 2831,
+          "holdout_brier": 0.186526,
+          "holdout_base_rate": 0.7527
+        },
+        {
+          "K": 200,
+          "train_n": 5612,
+          "train_brier": 0.188398,
+          "holdout_n": 2831,
+          "holdout_brier": 0.186457,
+          "holdout_base_rate": 0.7527
+        }
+      ],
+      "best_K": 200,
+      "best_holdout_brier": 0.186457,
+      "baselines_holdout": {
+        "n": 2831,
+        "pure_season_brier": 0.197007,
+        "pure_hist_brier": 0.186324,
+        "base_rate": 0.7527,
+        "base_rate_brier": 0.186124
+      }
+    }
+  },
+  "recommended_K": {
+    "5.5": 150,
+    "6.5": 100,
+    "7.5": 200
+  }
+}

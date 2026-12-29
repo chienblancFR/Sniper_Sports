@@ -144,6 +144,7 @@ def enregistrer_skip(
     vraie_cote=None,
     detail: str = "",
     edge_min_pct: float = 0.0,
+    maj_cloture: bool = True,
 ) -> bool:
     """Upsert d'une opportunité écartée. Retourne True si écrit."""
     rows = _lire(path)
@@ -152,6 +153,7 @@ def enregistrer_skip(
         edge_pct=edge_pct, kickoff=kickoff, exterieur=exterieur, domicile=domicile,
         ligue=ligue, marche=marche, handicap=handicap, selection=selection,
         vraie_cote=vraie_cote, detail=detail, edge_min_pct=edge_min_pct,
+        maj_cloture=maj_cloture,
     )
     if ok:
         _ecrire(path, rows)
@@ -192,6 +194,7 @@ def _upsert_skip(
     vraie_cote=None,
     detail: str = "",
     edge_min_pct: float = 0.0,
+    maj_cloture: bool = True,
 ) -> bool:
     edge = _fnum(edge_pct)
     if edge is not None and edge < edge_min_pct:
@@ -204,7 +207,7 @@ def _upsert_skip(
             continue
         if row.get("Statut") in STATUTS_REGLES or row.get("Statut") == STATUT_PRIS:
             return False
-        if cote and cote > 1.0:
+        if maj_cloture and cote and cote > 1.0:
             row["Cote_CLV"] = f"{cote:.3f}"
             row["CLV"] = _clv(row.get("Cote_Ref"), cote)
             row["CLV_OK"] = "OUI" if row.get("CLV") != "" else "NON"

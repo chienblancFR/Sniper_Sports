@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import ftplib
 import os
-import shutil
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,13 +27,12 @@ load_project_env("tennis")
 
 from odds_devig import proba_no_vig_shin_2way
 from tennis_calib import blend_model_market
+from tennis_journal import publier_journal_dashboard
 from tennis_params import (
-    PA_DATA_DIR,
     TENNIS_BANKROLL,
     TENNIS_BEST_OF_DEFAULT,
     TENNIS_DRY_RUN,
     TENNIS_EDGE_MIN,
-    TENNIS_JOURNAL_NOM,
     TENNIS_JOURNAL_PATH,
     TENNIS_MARKET_BLEND,
     TENNIS_MARKET_BLEND_ML,
@@ -43,13 +40,35 @@ from tennis_params import (
     TENNIS_MINUTES_AVANT_TIP,
     TENNIS_PRISE_HEURES_MAX,
     TENNIS_PRISE_HEURES_MIN,
+    TENNIS_API_TENNIS_ODDS,
+    TENNIS_API_TENNIS_ODDS_DAYS,
+    TENNIS_API_TENNIS_ODDS_TZ,
+    TENNIS_API_TENNIS_SERVE,
+    TENNIS_ESPN_OVERLAY,
     TENNIS_SACKMANN_AUTO_REFRESH,
     TENNIS_SACKMANN_REFRESH_HOURS,
     TENNIS_SCAN_HEURES_AVANCE,
     TENNIS_STATE_CACHE_HOURS,
     TENNIS_STATE_RELOAD_HOURS,
+    TENNIS_TOUS_CANDIDATS,
+    TENNIS_CLV_NEAR_TIP_MINUTES,
+    TENNIS_CLV_NEAR_TIP_SECONDS,
+    TENNIS_CLV_TRACK,
 )
 from tennis_state import TennisLiveState, get_live_state, infer_surface
+from skips_journal import (
+    actualiser_clv as skips_actualiser_clv,
+    chemin_skips,
+    enregistrer_skip,
+    marquer_pris as skips_marquer_pris,
+    publier_skips,
+    regler_skips,
+    skips_actif,
+    skips_edge_min_pct,
+)
+
+SKIPS_NOM_TENNIS = "journal_skips_tennis.csv"
+FICHIER_SKIPS_TENNIS = chemin_skips(SKIPS_NOM_TENNIS)
 
 _ROOT = Path(__file__).resolve().parent
 
@@ -91,6 +110,7 @@ JOURNAL_COLS = [
     "CommenceTime",
     "CoteClose",
     "CLV",
+    "CLV_OK",
     "Resultat",
     "PnL",
 ]
@@ -160,6 +180,8 @@ def list_active_atp_sports() -> list[dict]:
 
 
 def fetch_odds_for_sport(sport_key: str) -> list[dict]:
+    if not API_ODDS_KEY:
+        return []
     params = {
         "apiKey": API_ODDS_KEY,
         "regions": TENNIS_REGIONS,
@@ -176,6 +198,83 @@ def fetch_odds_for_sport(sport_key: str) -> list[dict]:
     if remaining is not None:
         log_tennis(f"Odds API quota restant={remaining}")
     return r.json() or []
+
+
+def _player_identity_key(name: str) -> str:
+    """
+    Identité floue Odds API ↔ API-Tennis :
+    « Lukas Neumayer » et « L. Neumayer » → ``l|neumayer``.
+    """
+    from tennis_state import normalize_player_name
+
+    parts = normalize_player_name(name).split()
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    last = parts[-1]
+    initials = "".join(p[0] for p in parts[:-1] if p)
+    return f"{initials}|{last}"
+
+
+def _match_pair_key(
+    player_a: str,
+    player_b: str,
+    commence_time: str | None = "",
+) -> str:
+    """Clé match stable (jour UTC + 2 joueurs), indépendante de la source cotes."""
+    ka = _player_identity_key(player_a)
+    kb = _player_identity_key(player_b)
+    if not ka or not kb:
+        return ""
+    if ka > kb:
+        ka, kb = kb, ka
+    day = (commence_time or "")[:10]
+    return f"{day}|{ka}|{kb}"
+
+
+def _event_pair_key(event: dict) -> str:
+    return _match_pair_key(
+        event.get("home_team") or "",
+        event.get("away_team") or "",
+        event.get("commence_time") or "",
+    )
+
+
+def fetch_api_tennis_odds_bundle() -> list[tuple[dict, dict]]:
+    """
+    Fallback / complément Odds API : Pncl via API-Tennis (ATP 250s etc.).
+    Retourne [(sport_meta, event), ...] shape compatible evaluate_event.
+    """
+    if not TENNIS_API_TENNIS_ODDS:
+        return []
+    try:
+        from tennis_api_tennis import api_tennis_key, fetch_upcoming_odds_events
+    except Exception as e:
+        log_tennis(f"API-Tennis odds import skip: {e}", level="warning")
+        return []
+    if not api_tennis_key():
+        log_tennis("API_TENNIS_KEY manquante — skip cotes API-Tennis", level="warning")
+        return []
+    try:
+        events = fetch_upcoming_odds_events(
+            days_ahead=int(TENNIS_API_TENNIS_ODDS_DAYS),
+            bookmaker_key=TENNIS_BOOKMAKER,
+            tz_name=TENNIS_API_TENNIS_ODDS_TZ,
+        )
+    except Exception as e:
+        log_tennis(f"API-Tennis odds fetch skip: {e}", level="warning")
+        return []
+    out: list[tuple[dict, dict]] = []
+    for ev in events:
+        title = ev.get("sport_title") or "ATP"
+        sport = {
+            "key": ev.get("sport_key") or "api_tennis_atp",
+            "title": title,
+            "active": True,
+        }
+        out.append((sport, ev))
+    return out
 
 
 def _parse_book_markets(event: dict) -> dict | None:
@@ -336,6 +435,15 @@ def evaluate_event(
             p_final, lam_eff = blend_model_market(p_model, p_mkt, lam_ml)
             edge = p_final * cote - 1.0
             if edge < edge_min:
+                if skips_actif("TENNIS"):
+                    enregistrer_skip(
+                        FICHIER_SKIPS_TENNIS, sport="TENNIS", id_match=eid,
+                        pari=f"{side}|{name}", raison="EDGE_SOUS_SEUIL",
+                        cote_ref=cote, edge_pct=edge * 100.0, kickoff=commence,
+                        exterieur=away, domicile=home, ligue=sport_key, marche=side,
+                        selection=name, vraie_cote=(1.0 / p_final if p_final > 1e-12 else None),
+                        detail=tourney, edge_min_pct=skips_edge_min_pct("TENNIS"),
+                    )
                 continue
             fair = 1.0 / p_final if p_final > 1e-12 else None
             if fair is None:
@@ -388,6 +496,15 @@ def evaluate_event(
             p_final, lam_eff = blend_model_market(p_model, p_mkt, lam_ou)
             edge = p_final * cote - 1.0
             if edge < edge_min:
+                if skips_actif("TENNIS"):
+                    enregistrer_skip(
+                        FICHIER_SKIPS_TENNIS, sport="TENNIS", id_match=eid,
+                        pari=f"{marche}|{sel}", raison="EDGE_SOUS_SEUIL",
+                        cote_ref=cote, edge_pct=edge * 100.0, kickoff=commence,
+                        exterieur=away, domicile=home, ligue=sport_key, marche=marche,
+                        selection=sel, vraie_cote=(1.0 / p_final if p_final > 1e-12 else None),
+                        detail=tourney, edge_min_pct=skips_edge_min_pct("TENNIS"),
+                    )
                 continue
             fair = 1.0 / p_final if p_final > 1e-12 else None
             if fair is None:
@@ -416,7 +533,16 @@ def evaluate_event(
     return candidates
 
 
+def _marche_family(marche: str) -> str:
+    """Famille de marché pour dédup corrélée : ML ou OU."""
+    m = (marche or "").strip()
+    if m.startswith("OU_") or m.upper().startswith("OU"):
+        return "OU"
+    return "ML"
+
+
 def _journal_keys() -> set[tuple[str, str]]:
+    """Clés (EventId, Marche) déjà journalisées."""
     keys: set[tuple[str, str]] = set()
     if not JOURNAL_PATH.is_file():
         return keys
@@ -429,52 +555,105 @@ def _journal_keys() -> set[tuple[str, str]]:
     return keys
 
 
-def publier_journal_dashboard() -> None:
+def _journal_families() -> set[tuple[str, str]]:
     """
-    Rend le journal visible pour Streamlit via l'URL PA /data/...
+    (pair_key, ML|OU) déjà pris.
 
-    Sur PythonAnywhere, le static `/data/` pointe souvent sur `~/` et non `~/data/`.
-    Canonique : `~/data/` ; miroir : `~/JOURNAL_NOM`. En local : FTP si PA_FTP_*.
+    pair_key flou : évite le double pari Odds API (noms complets) +
+    API-Tennis (L. Neumayer) sur le même match / même famille.
+    """
+    fams: set[tuple[str, str]] = set()
+    if not JOURNAL_PATH.is_file():
+        return fams
+    try:
+        with JOURNAL_PATH.open(encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                pk = _match_pair_key(
+                    row.get("PlayerA") or "",
+                    row.get("PlayerB") or "",
+                    row.get("CommenceTime") or "",
+                )
+                if not pk:
+                    # repli EventId si noms absents
+                    eid = row.get("EventId") or ""
+                    if not eid:
+                        continue
+                    pk = f"eid|{eid}"
+                fams.add((pk, _marche_family(row.get("Marche") or "")))
+    except Exception:
+        pass
+    return fams
+
+
+def _select_candidates(cands: list[EdgeCandidate]) -> list[EdgeCandidate]:
+    """
+    Par défaut : au plus 1 moneyline + 1 total jeux (meilleur edge) par event.
+    TENNIS_TOUS_CANDIDATS=true → tous les edges (paper exhaustif, lignes corrélées).
+    """
+    if TENNIS_TOUS_CANDIDATS or len(cands) <= 1:
+        return cands
+    best_ml: EdgeCandidate | None = None
+    best_ou: EdgeCandidate | None = None
+    for c in cands:
+        if _marche_family(c.marche) == "OU":
+            if best_ou is None or c.edge > best_ou.edge:
+                best_ou = c
+        else:
+            if best_ml is None or c.edge > best_ml.edge:
+                best_ml = c
+    out: list[EdgeCandidate] = []
+    if best_ml is not None:
+        out.append(best_ml)
+    if best_ou is not None:
+        out.append(best_ou)
+    n_drop = len(cands) - len(out)
+    if n_drop > 0:
+        kept = ", ".join(f"{c.selection}(+{c.edge * 100:.1f}%)" for c in out)
+        log_tennis(
+            f"Dedup match: garde {kept} — ignore {n_drop} edge(s) corrélé(s) "
+            f"| {cands[0].player_a} vs {cands[0].player_b}"
+        )
+    return out
+
+
+def _migrate_journal_schema() -> None:
+    """
+    Réécrit le journal si l'ordre des colonnes ≠ JOURNAL_COLS.
+
+    Sans ça, un append avec CLV_OK avant Resultat sur un CSV où CLV_OK
+    est en fin (ou absent) décale Resultat←'NON' et bloque le settle.
     """
     if not JOURNAL_PATH.is_file():
         return
-
-    journal_str = str(JOURNAL_PATH)
-    if os.path.isdir(PA_DATA_DIR) and journal_str.startswith(PA_DATA_DIR):
-        legacy = os.path.join(os.path.expanduser("~"), TENNIS_JOURNAL_NOM)
-        try:
-            if os.path.abspath(journal_str) != os.path.abspath(legacy):
-                shutil.copy2(journal_str, legacy)
-        except OSError as e:
-            log_tennis(f"Miroir journal static (~/) echoue : {e}", level="warning")
-        return
-
-    ftp_user = os.environ.get("PA_FTP_USER", "")
-    ftp_pass = os.environ.get("PA_FTP_PASSWORD", "")
-    if not ftp_user or not ftp_pass:
-        return
-    ftp_host = os.environ.get("PA_FTP_HOST", "ftp.pythonanywhere.com")
-    remote_dir = os.environ.get("PA_FTP_REMOTE_DIR", "/home/chienblanc/data")
-    remote_name = JOURNAL_PATH.name
     try:
-        with ftplib.FTP(ftp_host, timeout=30) as ftp:
-            ftp.login(ftp_user, ftp_pass)
-            ftp.cwd(remote_dir)
-            with JOURNAL_PATH.open("rb") as f:
-                ftp.storbinary(f"STOR {remote_name}", f)
-            try:
-                ftp.cwd("/home/chienblanc")
-                with JOURNAL_PATH.open("rb") as f:
-                    ftp.storbinary(f"STOR {remote_name}", f)
-            except Exception:
-                pass
-        log_tennis(f"Journal uploade → {ftp_host} ({remote_name})")
-    except Exception as e:
-        log_tennis(f"Upload FTP journal echoue : {e}", level="warning")
+        with JOURNAL_PATH.open(encoding="utf-8", newline="") as f:
+            r = csv.DictReader(f)
+            fields = list(r.fieldnames or [])
+            rows = list(r)
+    except Exception:
+        return
+    if fields == JOURNAL_COLS:
+        return
+    # Répare Resultat=NON parasite sur EN ATTENTE
+    for row in rows:
+        if (row.get("Statut") or "").strip() == "EN ATTENTE":
+            if (row.get("Resultat") or "").strip().upper() == "NON":
+                row["Resultat"] = ""
+    JOURNAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with JOURNAL_PATH.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=JOURNAL_COLS, extrasaction="ignore")
+        w.writeheader()
+        for row in rows:
+            w.writerow({k: row.get(k, "") for k in JOURNAL_COLS})
+    log_tennis(
+        f"Journal schema migre → {len(JOURNAL_COLS)} cols "
+        f"(ancien ordre {len(fields)} cols)"
+    )
 
 
 def append_journal(c: EdgeCandidate, *, dry_run: bool) -> None:
     JOURNAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _migrate_journal_schema()
     exists = JOURNAL_PATH.is_file()
     with JOURNAL_PATH.open("a", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=JOURNAL_COLS)
@@ -505,6 +684,7 @@ def append_journal(c: EdgeCandidate, *, dry_run: bool) -> None:
                 "CommenceTime": c.commence_time,
                 "CoteClose": f"{c.cote:.3f}",
                 "CLV": "0.00",
+                "CLV_OK": "NON",
                 "Resultat": "",
                 "PnL": "",
             }
@@ -516,6 +696,8 @@ def send_telegram(c: EdgeCandidate, *, dry_run: bool) -> None:
     if not TENNIS_TELEGRAM_TOKEN or not TENNIS_TELEGRAM_CHAT_ID:
         log_tennis("Telegram non configure — alerte console seule", level="warning")
         return
+    # Important : `OU_under_22.5` hors backticks → Telegram Markdown voit `_under_`
+    # (italique) → HTTP 400, et l'ancien code ignoraient la réponse.
     prefix = "🧪 *[DRY RUN — PAPER]*\n\n" if dry_run else ""
     msg = (
         prefix
@@ -523,15 +705,26 @@ def send_telegram(c: EdgeCandidate, *, dry_run: bool) -> None:
         f"{c.tourney} ({c.surface})\n"
         f"*{c.player_a}* vs *{c.player_b}*\n"
         f"──────────────\n"
-        f"Cible : `{c.selection}` ({c.marche})\n"
+        f"Cible : `{c.selection}` (`{c.marche}`)\n"
         f"Cote : *{c.cote}*  |  Fair : *{c.fair_cote}*\n"
         f"Edge : *+{c.edge * 100:.1f}%*  |  Mise paper : *{c.mise} €*\n"
         f"p_model {c.proba_modele:.1%} → p_mkt {c.proba_marche:.1%} "
         f"→ p_final {c.proba_final:.1%} (λ={c.blend_lam:.2f})"
     )
+    plain = (
+        ("[DRY RUN — PAPER]\n\n" if dry_run else "")
+        + f"SNIPER TENNIS\n{c.tourney} ({c.surface})\n"
+        f"{c.player_a} vs {c.player_b}\n"
+        f"Cible : {c.selection} ({c.marche})\n"
+        f"Cote : {c.cote} | Fair : {c.fair_cote}\n"
+        f"Edge : +{c.edge * 100:.1f}% | Mise paper : {c.mise} €\n"
+        f"p_model {c.proba_modele:.1%} → p_mkt {c.proba_marche:.1%} "
+        f"→ p_final {c.proba_final:.1%} (λ={c.blend_lam:.2f})"
+    )
+    url = f"https://api.telegram.org/bot{TENNIS_TELEGRAM_TOKEN}/sendMessage"
     try:
-        requests.post(
-            f"https://api.telegram.org/bot{TENNIS_TELEGRAM_TOKEN}/sendMessage",
+        r = requests.post(
+            url,
             json={
                 "chat_id": TENNIS_TELEGRAM_CHAT_ID,
                 "text": msg,
@@ -539,44 +732,184 @@ def send_telegram(c: EdgeCandidate, *, dry_run: bool) -> None:
             },
             timeout=10,
         )
+        if r.ok:
+            return
+        r2 = requests.post(
+            url,
+            json={"chat_id": TENNIS_TELEGRAM_CHAT_ID, "text": plain},
+            timeout=10,
+        )
+        if r2.ok:
+            log_tennis(
+                f"Telegram OK en plain (Markdown refuse {r.status_code}: "
+                f"{(r.text or '')[:120]})",
+                level="warning",
+            )
+        else:
+            log_tennis(
+                f"Telegram refuse: md={r.status_code} plain={r2.status_code} "
+                f"{(r2.text or r.text or '')[:160]}",
+                level="warning",
+            )
     except Exception as e:
         log_tennis(f"Telegram erreur: {e}", level="warning")
+
+
+def _process_event_candidates(
+    state: TennisLiveState,
+    sport: dict,
+    event: dict,
+    *,
+    edge_min: float,
+    dry: bool,
+    seen: set[tuple[str, str]],
+    seen_families: set[tuple[str, str]],
+    found: list[EdgeCandidate],
+) -> None:
+    raw = evaluate_event(state, sport, event, edge_min=edge_min)
+    # Filtre fenêtre avant sélection max-edge (sinon un edge hors prise
+    # pourrait battre un edge valide dans la fenêtre)
+    in_window: list[EdgeCandidate] = []
+    for cand in raw:
+        ok_prise, why = _within_prise_window(cand.commence_time)
+        if not ok_prise:
+            log_tennis(
+                f"EDGE ignore ({why}): {cand.selection} @ {cand.cote} "
+                f"+{cand.edge * 100:.1f}% | {cand.player_a} vs {cand.player_b}"
+            )
+            if skips_actif("TENNIS"):
+                enregistrer_skip(
+                    FICHIER_SKIPS_TENNIS, sport="TENNIS", id_match=cand.event_id,
+                    pari=f"{cand.marche}|{cand.selection}", raison="FENETRE",
+                    cote_ref=cand.cote, edge_pct=cand.edge * 100.0,
+                    kickoff=cand.commence_time, exterieur=cand.player_b, domicile=cand.player_a,
+                    ligue=cand.sport_key, marche=cand.marche, selection=cand.selection,
+                    vraie_cote=cand.fair_cote, detail=why,
+                    edge_min_pct=skips_edge_min_pct("TENNIS"),
+                )
+            continue
+        in_window.append(cand)
+
+    retenus_sel = {(c.event_id, c.marche, c.selection) for c in _select_candidates(in_window)}
+    for cand in in_window:
+        if (cand.event_id, cand.marche, cand.selection) not in retenus_sel and skips_actif("TENNIS"):
+            enregistrer_skip(
+                FICHIER_SKIPS_TENNIS, sport="TENNIS", id_match=cand.event_id,
+                pari=f"{cand.marche}|{cand.selection}", raison="DEDUP",
+                cote_ref=cand.cote, edge_pct=cand.edge * 100.0,
+                kickoff=cand.commence_time, exterieur=cand.player_b, domicile=cand.player_a,
+                ligue=cand.sport_key, marche=cand.marche, selection=cand.selection,
+                vraie_cote=cand.fair_cote, edge_min_pct=skips_edge_min_pct("TENNIS"),
+            )
+
+    for cand in _select_candidates(in_window):
+        dedup = (cand.event_id, cand.marche)
+        if dedup in seen:
+            continue
+        family = _marche_family(cand.marche)
+        pair_key = _match_pair_key(
+            cand.player_a, cand.player_b, cand.commence_time
+        ) or f"eid|{cand.event_id}"
+        fam_key = (pair_key, family)
+        if not TENNIS_TOUS_CANDIDATS and fam_key in seen_families:
+            log_tennis(
+                f"EDGE ignore (deja 1 {family} sur ce match): {cand.selection} @ {cand.cote} "
+                f"+{cand.edge * 100:.1f}% | {cand.player_a} vs {cand.player_b}"
+            )
+            if skips_actif("TENNIS"):
+                enregistrer_skip(
+                    FICHIER_SKIPS_TENNIS, sport="TENNIS", id_match=cand.event_id,
+                    pari=f"{cand.marche}|{cand.selection}", raison="FAMILLE_DEJA_PRISE",
+                    cote_ref=cand.cote, edge_pct=cand.edge * 100.0,
+                    kickoff=cand.commence_time, exterieur=cand.player_b, domicile=cand.player_a,
+                    ligue=cand.sport_key, marche=cand.marche, selection=cand.selection,
+                    vraie_cote=cand.fair_cote, edge_min_pct=skips_edge_min_pct("TENNIS"),
+                )
+            continue
+        found.append(cand)
+        seen.add(dedup)
+        seen_families.add(fam_key)
+        # Aussi bloquer l'EventId brut (repli journals anciens)
+        seen_families.add((f"eid|{cand.event_id}", family))
+        log_tennis(
+            f"EDGE {cand.selection} @ {cand.cote} "
+            f"(fair {cand.fair_cote}) +{cand.edge * 100:.1f}% "
+            f"| p {cand.proba_modele:.1%}->{cand.proba_final:.1%} "
+            f"(mkt {cand.proba_marche:.1%}, λ={cand.blend_lam:.2f}) "
+            f"| {cand.player_a} vs {cand.player_b}"
+        )
+        append_journal(cand, dry_run=dry)
+        skips_marquer_pris(
+            FICHIER_SKIPS_TENNIS, "TENNIS", cand.event_id, f"{cand.marche}|{cand.selection}",
+        )
+        send_telegram(cand, dry_run=dry)
 
 
 def scan_once(state: TennisLiveState, *, edge_min: float | None = None) -> list[EdgeCandidate]:
     emin = TENNIS_EDGE_MIN if edge_min is None else edge_min
     dry = TENNIS_DRY_RUN if isinstance(TENNIS_DRY_RUN, bool) else _env_bool("TENNIS_DRY_RUN", True)
-    sports = list_active_atp_sports()
-    log_tennis(f"{len(sports)} tournoi(s) ATP actif(s)")
+    sports = list_active_atp_sports() if API_ODDS_KEY else []
+    log_tennis(f"{len(sports)} tournoi(s) ATP actif(s) Odds API")
     seen = _journal_keys()
+    seen_families = _journal_families()
     found: list[EdgeCandidate] = []
+    covered_pairs: set[str] = set()
+    n_odds_events = 0
     for sport in sports:
         key = sport.get("key") or ""
         events = fetch_odds_for_sport(key)
+        n_odds_events += len(events)
         log_tennis(f"{sport.get('title', key)}: {len(events)} event(s)")
         for event in events:
-            for cand in evaluate_event(state, sport, event, edge_min=emin):
-                dedup = (cand.event_id, cand.marche)
-                if dedup in seen:
-                    continue
-                ok_prise, why = _within_prise_window(cand.commence_time)
-                if not ok_prise:
-                    log_tennis(
-                        f"EDGE ignore ({why}): {cand.selection} @ {cand.cote} "
-                        f"+{cand.edge * 100:.1f}% | {cand.player_a} vs {cand.player_b}"
-                    )
-                    continue
-                found.append(cand)
-                seen.add(dedup)
-                log_tennis(
-                    f"EDGE {cand.selection} @ {cand.cote} "
-                    f"(fair {cand.fair_cote}) +{cand.edge * 100:.1f}% "
-                    f"| p {cand.proba_modele:.1%}->{cand.proba_final:.1%} "
-                    f"(mkt {cand.proba_marche:.1%}, λ={cand.blend_lam:.2f}) "
-                    f"| {cand.player_a} vs {cand.player_b}"
-                )
-                append_journal(cand, dry_run=dry)
-                send_telegram(cand, dry_run=dry)
+            pk = _event_pair_key(event)
+            if pk:
+                covered_pairs.add(pk)
+            _process_event_candidates(
+                state,
+                sport,
+                event,
+                edge_min=emin,
+                dry=dry,
+                seen=seen,
+                seen_families=seen_families,
+                found=found,
+            )
+
+    # Complément / fallback : ATP 250s etc. absents de The Odds API
+    # Skip si la paire (noms flous) est déjà couverte par Odds API
+    if TENNIS_API_TENNIS_ODDS:
+        api_bundle = fetch_api_tennis_odds_bundle()
+        n_new = 0
+        n_skip_dup = 0
+        for sport, event in api_bundle:
+            pk = _event_pair_key(event)
+            if pk and pk in covered_pairs:
+                n_skip_dup += 1
+                continue
+            if pk:
+                covered_pairs.add(pk)
+            n_new += 1
+            _process_event_candidates(
+                state,
+                sport,
+                event,
+                edge_min=emin,
+                dry=dry,
+                seen=seen,
+                seen_families=seen_families,
+                found=found,
+            )
+        log_tennis(
+            f"API-Tennis odds: {len(api_bundle)} event(s) Pncl, "
+            f"{n_new} nouveau(x) (hors Odds API)"
+            + (f", {n_skip_dup} doublon(s) noms skips" if n_skip_dup else "")
+        )
+    elif n_odds_events == 0:
+        log_tennis(
+            "Aucun event Odds API et TENNIS_API_TENNIS_ODDS=false — rien a scanner",
+            level="warning",
+        )
+
     if not found:
         log_tennis("Aucun nouvel edge au-dessus du seuil")
     from tennis_params import TENNIS_AUTO_SETTLE, TENNIS_CLV_TRACK
@@ -600,6 +933,15 @@ def scan_once(state: TennisLiveState, *, edge_min: float | None = None) -> list[
                 log_tennis(f"Reglement auto: {n_set} pari(s) ML → REGLE")
         except Exception as e:
             log_tennis(f"Settle skip: {e}", level="warning")
+    if skips_actif("TENNIS"):
+        try:
+            from tennis_clv import regler_skips_tennis
+            n_sk = regler_skips_tennis(FICHIER_SKIPS_TENNIS)
+            publier_skips(FICHIER_SKIPS_TENNIS)
+            if n_sk:
+                log_tennis(f"Skips fictifs regles: {n_sk}")
+        except Exception as e:
+            log_tennis(f"Skips settle: {e}", level="warning")
     return found
 
 
@@ -627,7 +969,6 @@ def main() -> int:
             settle_results,
             traquer_et_actualiser_clv,
         )
-        from tennis_params import TENNIS_CLV_TRACK
 
         if not TENNIS_CLV_TRACK:
             log_tennis("TENNIS_CLV_TRACK=false — skip", level="warning")
@@ -641,12 +982,20 @@ def main() -> int:
         print_report()
         return 0
 
-    if not API_ODDS_KEY:
+    from tennis_api_tennis import api_tennis_key
+
+    if not API_ODDS_KEY and not (TENNIS_API_TENNIS_ODDS and api_tennis_key()):
         log_tennis(
-            f"API_ODDS_KEY manquante — verifier {env_files_hint('tennis')}",
+            f"API_ODDS_KEY (ou API_TENNIS_KEY + TENNIS_API_TENNIS_ODDS) manquante — "
+            f"verifier {env_files_hint('tennis')}",
             level="error",
         )
         return 1
+    if not API_ODDS_KEY:
+        log_tennis(
+            "API_ODDS_KEY absente — scan cotes via API-Tennis uniquement",
+            level="warning",
+        )
 
     dry = TENNIS_DRY_RUN if isinstance(TENNIS_DRY_RUN, bool) else _env_bool("TENNIS_DRY_RUN", True)
     mode = "DRY RUN (paper)" if dry else "LIVE"
@@ -659,6 +1008,10 @@ def main() -> int:
         f"prise {TENNIS_PRISE_HEURES_MIN:.0f}–{TENNIS_PRISE_HEURES_MAX:.0f}h avant tip "
         f"(stop {TENNIS_MINUTES_AVANT_TIP:.0f}min)"
     )
+    if TENNIS_TOUS_CANDIDATS:
+        log_tennis("Prise: TOUS candidats (plusieurs lignes O/U possibles / match)")
+    else:
+        log_tennis("Prise: 1 ML + 1 O/U max / match (meilleur edge)")
     if TENNIS_MARKET_BLEND:
         log_tennis(
             f"Market blend ON — λ_ML={TENNIS_MARKET_BLEND_ML:.2f} "
@@ -673,6 +1026,20 @@ def main() -> int:
             f"{TENNIS_SACKMANN_REFRESH_HOURS:.0f}h ; reload etat chaque "
             f"{TENNIS_STATE_RELOAD_HOURS:.0f}h"
         )
+    if TENNIS_ESPN_OVERLAY:
+        log_tennis(
+            "ESPN overlay ON — Elo/fatigue completes si Sackmann en retard"
+        )
+    if TENNIS_API_TENNIS_SERVE:
+        from tennis_api_tennis import api_tennis_key
+
+        if api_tennis_key():
+            log_tennis("API-Tennis serve ON — maj stats 1er/2e service")
+        else:
+            log_tennis(
+                "API-Tennis serve: API_TENNIS_KEY manquante (env/tennis.env)",
+                level="warning",
+            )
     log_tennis("Chargement etat PIT (Elo + service)…")
     t0 = time.perf_counter()
     state = get_live_state(
@@ -692,6 +1059,38 @@ def main() -> int:
         return 0
 
     reload_s = max(300.0, float(TENNIS_STATE_RELOAD_HOURS) * 3600.0)
+
+    def _pause_clv_seconds() -> float:
+        """Poll serré près du tip (= dernière cote Pncl avant gel, style NHL dense)."""
+        base = float(TENNIS_LOOP_SECONDS)
+        if not TENNIS_CLV_TRACK:
+            return base
+        near_m = float(TENNIS_CLV_NEAR_TIP_MINUTES)
+        near_s = float(TENNIS_CLV_NEAR_TIP_SECONDS)
+        if near_m <= 0 or near_s <= 0:
+            return base
+        if not JOURNAL_PATH.is_file():
+            return base
+        try:
+            now = datetime.now(timezone.utc)
+            with JOURNAL_PATH.open(encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    if (row.get("Statut") or "") != "EN ATTENTE":
+                        continue
+                    tip_s = row.get("CommenceTime") or ""
+                    if not tip_s:
+                        continue
+                    try:
+                        tip = datetime.fromisoformat(tip_s.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    mins = (tip - now).total_seconds() / 60.0
+                    if 0.0 < mins <= near_m:
+                        return min(base, near_s)
+        except Exception:
+            pass
+        return base
+
     while True:
         try:
             if time.time() - last_state_load >= reload_s:
@@ -711,8 +1110,12 @@ def main() -> int:
             scan_once(state, edge_min=args.edge_min)
         except Exception as e:
             log_tennis(f"Erreur scan: {e}", level="error")
-        log_tennis(f"Pause {TENNIS_LOOP_SECONDS:.0f}s…")
-        time.sleep(TENNIS_LOOP_SECONDS)
+        pause = _pause_clv_seconds()
+        if pause < float(TENNIS_LOOP_SECONDS):
+            log_tennis(f"Pause {pause:.0f}s (CLV near-tip)…")
+        else:
+            log_tennis(f"Pause {pause:.0f}s…")
+        time.sleep(pause)
 
 
 if __name__ == "__main__":

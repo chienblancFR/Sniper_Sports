@@ -1,6 +1,12 @@
 import os
+import sys
 from datetime import datetime
 from io import StringIO
+
+# Streamlit Cloud lance ce fichier depuis mlb_app/ : skips_journal et config_env sont à la racine.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 import pandas as pd
 import requests
@@ -17,10 +23,19 @@ from utils_mlb_dashboard import (
     creer_graphique_clv_cumule,
     creer_graphique_pl_marche,
     filtre_temporel_sidebar,
+    format_ic_roi_1u,
+    lecture_ic_roi_1u,
     masque_clv_ok,
     nettoyer_colonnes_numeriques,
+    preparer_calibration_evaluations,
     preparer_calibration_mlb,
+    stats_clv_clev,
+    stats_roi_1u,
     tableau_brier_par_segment,
+    tableau_clev_checkpoints,
+    tableau_clev_par_horaire,
+    tableau_clv_clev_par_marche,
+    tableau_roi_1u_par_marche,
     verifier_authentification,
 )
 
@@ -60,7 +75,6 @@ if MLB_DRY_RUN:
     st.info(f"🧪 **Paper trading** `{MLB_SAISON_TAG}` — journal simulé, pas de mise réelle.")
 else:
     st.warning(f"⚠️ Mode **LIVE** `{MLB_SAISON_TAG}`")
-
 COULEURS_CLV_MLB = {
     "Full Game · Moneyline": "#00BFFF",
     "Full Game · Over/Under": "#FF4500",
@@ -71,9 +85,10 @@ COULEURS_CLV_MLB = {
 
 def _candidats_fichiers(nom: str) -> list[str]:
     paths = []
-    env_key = "MLB_HISTORIQUE_FG" if nom == FICHIER_FG else "MLB_HISTORIQUE_F5"
-    if os.environ.get(env_key):
-        paths.append(os.environ[env_key])
+    if nom == FICHIER_FG and os.environ.get("MLB_HISTORIQUE_FG"):
+        paths.append(os.environ["MLB_HISTORIQUE_FG"])
+    elif nom == FICHIER_F5 and os.environ.get("MLB_HISTORIQUE_F5"):
+        paths.append(os.environ["MLB_HISTORIQUE_F5"])
     if os.path.isdir(PA_DATA_DIR):
         paths.append(os.path.join(PA_DATA_DIR, nom))
     paths.extend([
@@ -254,6 +269,63 @@ if st.sidebar.button("🔄 Rafraîchir les données", use_container_width=True):
 df, statut_chargement, source = load_and_merge_data()
 st.caption(f"📡 Live : **{source}** (cache 60 s)")
 
+def _charger_evaluations_mlb():
+    nom = f"journal_evaluations_mlb_{MLB_SAISON_TAG}.csv"
+    url = os.environ.get(
+        "MLB_URL_EVAL",
+        f"https://chienblanc.pythonanywhere.com/data/{nom}",
+    )
+    df_eval, statut, src = _charger_csv_mlb(url, nom)
+    return df_eval, statut, src
+
+
+def afficher_calibration_evaluations():
+    st.markdown("---")
+    st.subheader("Calibration sur toutes les lignes évaluées")
+    st.caption(
+        "Chaque côté analysé est gardé, y compris un edge négatif. "
+        "Une ligne = un match et une sélection, avec la dernière proba vue avant le match. "
+        "Les deux côtés d’un marché sont inclus : ce n’est pas le ROI des tickets pris."
+    )
+    df_eval, statut_eval, src_eval = _charger_evaluations_mlb()
+    colonnes_eval = {"Resultat", "P_Modele_Derniere", "P_Brute_Derniere", "Marche"}
+    if statut_eval != "ok" or df_eval.empty or not colonnes_eval.issubset(df_eval.columns):
+        st.info("Journal d’évaluation encore vide. Il se remplit dès le premier scan 2027.")
+        return
+    st.caption(f"Source : {src_eval}")
+    df_cal_eval = preparer_calibration_evaluations(df_eval)
+    n_attente = int((df_eval["Resultat"].astype(str).str.upper() == "EN_ATTENTE").sum())
+    st.caption(f"{len(df_eval)} lignes évaluées · {len(df_cal_eval)} réglées hors push · {n_attente} en attente.")
+    tableau_ck = tableau_clev_checkpoints(df_eval)
+    if not tableau_ck.empty:
+        st.markdown("**CLEV de la même ligne selon le moment**")
+        st.caption(
+            "Chaque point est la cote vue à 180, 120, 60 ou 30 min, comparée à la même clôture sans marge. "
+            "Une case vide veut dire qu’aucun scan n’est tombé dans cette fenêtre."
+        )
+        st.dataframe(tableau_ck, use_container_width=True, hide_index=True)
+    if len(df_cal_eval) < 20:
+        st.info("Calibration complète : minimum 20 lignes réglées hors push.")
+        return
+    brier_eval = calculer_brier_score(df_cal_eval)
+    gap_eval = (df_cal_eval["outcome"].mean() - df_cal_eval["p_model"].mean()) * 100
+    e1, e2, e3, e4 = st.columns(4)
+    e1.metric("Brier lignes évaluées", f"{brier_eval:.4f}")
+    e2.metric("Lignes réglées", len(df_cal_eval))
+    e3.metric("Prob. moyenne", f"{df_cal_eval['p_model'].mean() * 100:.1f} %")
+    e4.metric("Fréquence réelle", f"{df_cal_eval['outcome'].mean() * 100:.1f} %", f"gap {gap_eval:+.1f} pp")
+    brut = df_cal_eval[df_cal_eval["p_brut"].between(0.05, 0.95)]
+    if len(brut) >= 20:
+        brier_brut = float(((brut["p_brut"] - brut["outcome"]) ** 2).mean())
+        st.caption(f"Brier proba brute {brier_brut:.4f} · Brier proba calibrée {brier_eval:.4f}. Plus bas = mieux.")
+    df_bins_eval = calibration_par_probabilite_mlb(df_cal_eval, p_min=0.10, p_max=0.90)
+    if not df_bins_eval.empty:
+        st.plotly_chart(creer_graphique_calibration_prob_mlb(df_bins_eval), use_container_width=True)
+    tb_eval = tableau_brier_par_segment(df_cal_eval, "Categorie", min_n=3)
+    if not tb_eval.empty:
+        st.dataframe(tb_eval, use_container_width=True, hide_index=True)
+
+
 if statut_chargement == "missing":
     st.warning(
         "⚠️ Journaux MLB introuvables.\n\n"
@@ -262,6 +334,7 @@ if statut_chargement == "missing":
         "(local, dossier PA `/data/`, ou URL PythonAnywhere). "
         "Vérifiez que le bot MLB tourne et publie les CSV paper."
     )
+    afficher_calibration_evaluations()
     st.stop()
 
 afficher_alertes_chargement(
@@ -276,6 +349,10 @@ with st.sidebar.expander("🔍 Diagnostic données", expanded=(n_attente_raw == 
     st.write(f"**En attente (brut) :** {n_attente_raw}")
     if not df.empty and "Result" in df.columns:
         st.write("**Résultats :**", df["Result"].value_counts().to_dict())
+        connus = {"✅ GAGNÉ", "❌ PERDU", "🔄 REMBOURSÉ", "En attente"}
+        n_autres = int((~df["Result"].isin(connus)).sum())
+        if n_autres:
+            st.write(f"**Résultats non classés :** {n_autres}")
     if not df.empty and "Segment" in df.columns:
         st.write("**Par segment :**", df["Segment"].value_counts().to_dict())
 
@@ -284,8 +361,6 @@ st.sidebar.header("🎯 Filtres Live")
 
 vue = st.sidebar.radio("Vue", ["📊 Dashboard", "🧪 Analyse stratégie"], key="mlb_vue", horizontal=True)
 if vue == "🧪 Analyse stratégie":
-    import sys
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from analyse_strategie import afficher_onglet_strategie
     st.header("🧪 Analyse stratégie — CLV, résultats réels, variance")
     afficher_onglet_strategie(filtre_temporel_sidebar(df, key_prefix="mlb_strat"), "mlb", unite="U")
@@ -315,7 +390,7 @@ if not df_live.empty and "Match" in df_live.columns:
         key="mlb_equipe",
     )
     if equipe_choisie != "Toutes les Équipes":
-        df_live = df_live[df_live["Match"].str.contains(equipe_choisie, na=False)]
+        df_live = df_live[df_live["Match"].str.contains(equipe_choisie, na=False, regex=False)]
 
 if not df_live.empty and "Catégorie" in df_live.columns:
     categories = sorted(df_live["Catégorie"].unique().tolist())
@@ -357,7 +432,7 @@ df_clv_ok = (
     df_termines[masque_clv_ok(df_termines)]
     if not df_termines.empty else pd.DataFrame()
 )
-clv_moy = df_clv_ok["CLV_Fermeture"].mean() if not df_clv_ok.empty else None
+prix = stats_clv_clev(df_termines)
 df_edge_ok = df_termines[df_termines["Edge_Pct"].notna()] if not df_termines.empty else pd.DataFrame()
 edge_moy = df_edge_ok["Edge_Pct"].mean() if not df_edge_ok.empty else None
 
@@ -368,29 +443,75 @@ c3.metric("Winrate", f"{winrate:.1f} %")
 c4.metric("Max Drawdown", f"{max_dd_pct:.1f} %")
 c5.metric("Paris en Attente", f"{len(df_attente)}")
 c6.metric(
-    "CLV moyen",
-    f"{clv_moy:+.2f} %" if clv_moy is not None else "N/A",
-    help=f"Clôture relevée sur {len(df_clv_ok)} / {len(df_termines)} paris",
+    "CLV brute",
+    f"{prix['clv_brute']:+.2f} %" if prix["clv_brute"] is not None else "N/A",
+    help=f"Cote prise contre cote de clôture, marge comprise. {prix['n_clv']} / {len(df_termines)} clôtures.",
 )
 c7.metric(
-    "Edge moyen",
-    f"{edge_moy:+.2f} %" if edge_moy is not None else "N/A",
-    help=f"Sur {len(df_edge_ok)} paris avec edge enregistré",
+    "CLEV",
+    f"{prix['clev']:+.2f} %" if prix["clev"] is not None else "N/A",
+    help=(
+        f"Cote prise contre clôture sans marge. {prix['n_clev']} paris. "
+        "Au-dessus de 0, le prix avait une valeur réelle."
+        if prix["clev"] is not None
+        else "CLEV indisponible : le journal n’a pas encore la clôture sans marge."
+    ),
 )
+legende_prix = (
+    "CLV brute : le prix a-t-il bougé en notre faveur ? "
+    "CLEV : ce prix bat-il la clôture Pinnacle une fois la marge retirée ?"
+)
+if edge_moy is not None:
+    legende_prix += f" Edge moyen : {edge_moy:+.2f} %."
+st.caption(legende_prix)
 
-if not df_termines.empty and "CLV_Novig" in df_termines.columns:
+st.markdown("#### ROI à 1 U et intervalle de confiance")
+st.caption(
+    "Mise plate : chaque ticket compte 1 U. "
+    "L’IC 95 % dit si le ROI observé peut encore venir du hasard. "
+    "Le ROI du bandeau ci-dessus reste pondéré par les mises réelles."
+)
+stats_1u = stats_roi_1u(df_termines)
+k1, k2, k3 = st.columns(3)
+k1.metric(
+    "ROI à 1 U",
+    f"{stats_1u['roi_pct']:+.2f} %" if stats_1u["roi_pct"] is not None else "N/A",
+    help=f"Sur {stats_1u['n']} paris GAGNÉ / PERDU, hors remboursements",
+)
+k2.metric("IC 95 %", format_ic_roi_1u(stats_1u))
+k3.metric("Paris à 1 U", stats_1u["n"])
+st.caption(lecture_ic_roi_1u(stats_1u))
+
+tableau_1u = tableau_roi_1u_par_marche(df_termines)
+if not tableau_1u.empty:
+    st.dataframe(tableau_1u, use_container_width=True, hide_index=True)
+
+if not df_termines.empty:
     st.markdown("#### Battre la clôture Pinnacle")
-    st.caption("CLV no-vig = marge Pinnacle retirée. Au-dessus de 0, le prix pris a une valeur réelle.")
-    lignes_clv = []
-    for cat, sub in df_termines.groupby("Catégorie"):
-        rel = sub[masque_clv_ok(sub)]
-        lignes_clv.append({
-            "Marché": cat, "Paris": len(sub),
-            "Clôture relevée %": round(100 * len(rel) / len(sub), 1),
-            "CLV brute %": round(rel["CLV_Fermeture"].mean(), 2) if len(rel) else None,
-            "CLV no-vig %": round(rel["CLV_Novig"].mean(), 2) if len(rel) else None,
-        })
-    st.dataframe(pd.DataFrame(lignes_clv), use_container_width=True, hide_index=True)
+    if prix["clev"] is None:
+        st.caption(
+            "CLV brute = cote prise contre cote de clôture affichée. "
+            "CLEV = cote prise contre clôture sans marge. "
+            "La CLEV reste vide : ce journal n’a pas encore `CLV_Novig`."
+        )
+    else:
+        st.caption(
+            "CLV brute = cote prise contre cote de clôture affichée. "
+            "CLEV = cote prise contre clôture sans marge. "
+            f"CLEV calculée sur {prix['n_clev']} clôture(s)."
+        )
+    tableau_prix = tableau_clv_clev_par_marche(df_termines)
+    if not tableau_prix.empty:
+        st.dataframe(tableau_prix, use_container_width=True, hide_index=True)
+    tableau_horaire = tableau_clev_par_horaire(df_termines)
+    if not tableau_horaire.empty:
+        st.markdown("#### CLEV selon l’heure de prise")
+        st.caption(
+            "Même clôture, tickets regroupés par heure avant le match. "
+            "Si la CLEV s’améliore en se rapprochant du match, le sujet est le timing. "
+            "Si elle reste mauvaise sous 1 h, le sujet est le paramètre ou le modèle."
+        )
+        st.dataframe(tableau_horaire, use_container_width=True, hide_index=True)
 
 if not df_termines.empty and "Segment" in df_termines.columns:
     st.markdown("#### Comparaison Full Game vs F5")
@@ -405,6 +526,15 @@ if not df_termines.empty and "Segment" in df_termines.columns:
             wr_seg = len(sub[sub["Result"] == "✅ GAGNÉ"]) / len(sub) * 100
             roi_seg = (pl_seg / sub["Mise"].sum() * 100) if sub["Mise"].sum() > 0 else 0
             st.metric(f"{seg}", f"{pl_seg:+.2f} U", f"ROI {roi_seg:.1f} % · WR {wr_seg:.0f} %")
+            s_seg = stats_roi_1u(sub)
+            if s_seg["roi_pct"] is not None:
+                st.caption(
+                    f"ROI 1 U {s_seg['roi_pct']:+.2f} % · IC 95 % {format_ic_roi_1u(s_seg)}"
+                )
+            p_seg = stats_clv_clev(sub)
+            clv_txt = f"{p_seg['clv_brute']:+.2f} %" if p_seg["clv_brute"] is not None else "N/A"
+            clev_txt = f"{p_seg['clev']:+.2f} %" if p_seg["clev"] is not None else "N/A"
+            st.caption(f"CLV brute {clv_txt} · CLEV {clev_txt}")
 
 st.markdown("---")
 
@@ -443,17 +573,31 @@ with col_gauche:
         st.write("Données insuffisantes.")
 
 with col_droite:
-    st.subheader("⚖️ Tracking CLV par Marché")
+    st.subheader("⚖️ Tracking CLV brute et CLEV")
     if not df_clv_ok.empty:
         df_clv_chart = df_clv_ok.copy()
         df_clv_chart["CLV"] = df_clv_chart["CLV_Fermeture"] / 100.0
         df_clv_chart["Type_Marche"] = df_clv_chart["Catégorie"]
+        st.caption("CLV brute cumulée")
         fig_clv = creer_graphique_clv_cumule(
             df_clv_chart,
             col_marche="Type_Marche",
             couleurs=COULEURS_CLV_MLB,
         )
         st.plotly_chart(fig_clv, use_container_width=True)
+        if "CLV_Novig" in df_clv_ok.columns and df_clv_ok["CLV_Novig"].notna().any():
+            df_clev_chart = df_clv_ok[df_clv_ok["CLV_Novig"].notna()].copy()
+            df_clev_chart["CLV"] = df_clev_chart["CLV_Novig"] / 100.0
+            df_clev_chart["Type_Marche"] = df_clev_chart["Catégorie"]
+            st.caption("CLEV cumulée, marge retirée")
+            fig_clev = creer_graphique_clv_cumule(
+                df_clev_chart,
+                col_marche="Type_Marche",
+                couleurs=COULEURS_CLV_MLB,
+            )
+            st.plotly_chart(fig_clev, use_container_width=True)
+        else:
+            st.caption("CLEV : pas encore de clôture sans marge dans ce journal.")
     elif not df_termines.empty:
         st.write("En attente des données de fermeture Pinnacle.")
     else:
@@ -478,10 +622,20 @@ if len(df_cal) >= 20:
     b2.metric("Paris analysés", len(df_cal))
     b3.metric("Prob. moyenne modèle", f"{df_cal['p_model'].mean() * 100:.1f} %")
     b4.metric(
-        "Win rate réel",
+        "Win rate calibration",
         f"{df_cal['outcome'].mean() * 100:.1f} %",
         f"gap {gap_pp:+.1f} pp",
+        help="Même échantillon que le Brier : probabilités entre 5 % et 95 %.",
     )
+    if "p_brut" in df_cal.columns and df_cal["p_brut"].notna().sum() >= 20:
+        brut = df_cal[df_cal["p_brut"].between(0.05, 0.95) & df_cal["p_model"].between(0.05, 0.95)]
+        if len(brut) >= 20:
+            brier_brut = float(((brut["p_brut"] - brut["outcome"]) ** 2).mean())
+            brier_apres = float(((brut["p_model"] - brut["outcome"]) ** 2).mean())
+            st.caption(
+                f"Brier proba brute {brier_brut:.4f} · Brier proba du pari {brier_apres:.4f} "
+                f"sur {len(brut)} paris. Plus bas = mieux. Le test utile est 2027, pas 2026."
+            )
 
     col_cal_l, col_cal_r = st.columns(2)
     with col_cal_l:
@@ -503,6 +657,8 @@ if len(df_cal) >= 20:
             st.caption("Pas assez de données par marché.")
 else:
     st.info("Calibration Brier : minimum 20 paris clôturés requis.")
+
+afficher_calibration_evaluations()
 
 # ==========================================
 # 📡 PARIS EN ATTENTE
@@ -592,7 +748,7 @@ st.subheader("📰 Historique complet des paris clôturés")
 
 if not df_clotures.empty:
     df_hist = df_clotures.sort_values(by="Date", ascending=False).copy()
-    colonnes_hist = ["Date", "Match", "Pari", "Segment", "Cote", "Mise", "Result", "P&L", "CLV_Fermeture"]
+    colonnes_hist = ["Date", "Match", "Pari", "Segment", "Cote", "Mise", "Result", "P&L", "CLV_Fermeture", "CLV_Novig"]
     colonnes_hist = [c for c in colonnes_hist if c in df_hist.columns]
     df_hist = df_hist[colonnes_hist]
     df_hist["P&L"] = df_hist["P&L"].round(2)
@@ -620,7 +776,7 @@ st.subheader("📰 Bilan : 10 derniers paris terminés")
 
 if not df_clotures.empty:
     df_derniers = df_clotures.sort_values(by="Date", ascending=False).head(10)
-    colonnes_hist = ["Date", "Match", "Pari", "Segment", "Cote", "Mise", "Result", "P&L", "CLV_Fermeture"]
+    colonnes_hist = ["Date", "Match", "Pari", "Segment", "Cote", "Mise", "Result", "P&L", "CLV_Fermeture", "CLV_Novig"]
     colonnes_hist = [c for c in colonnes_hist if c in df_derniers.columns]
     df_derniers = df_derniers[colonnes_hist].copy()
     df_derniers["P&L"] = df_derniers["P&L"].round(2)

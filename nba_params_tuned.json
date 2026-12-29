@@ -1,27 +1,34 @@
 {
   "_meta": {
-    "generated_at": "2026-10-10T07:53:03.876115+00:00",
+    "generated_at": "2026-12-22T18:11:07.053086+00:00",
     "source": "backtest_tune",
     "saisons": [
       2022,
       2023,
-      2024
+      2024,
+      2025
     ],
-    "n_matchs_tune": 1998,
-    "n_matchs_full": 3690,
-    "brier_ml_defaults": 0.223576,
-    "brier_ml_tuned": 0.219786,
-    "tune_maxiter": 80,
+    "n_matchs_tune": 4920,
+    "n_matchs_full": 4920,
+    "objectif": "mixte",
+    "score_defaults": 0.29743,
+    "score_tuned": 0.296385,
+    "brier_ml_tuned": 0.217112,
+    "mae_marge_tuned": 10.809,
+    "mae_total_tuned": 15.183,
+    "bias_total_tuned": -1.891,
+    "tune_maxiter": 20,
     "nelder_mead_success": false
   },
   "_global": {
-    "n_prior": 3.0,
-    "rating_half_life_jours": 66.52,
-    "blend_gp_plein": 26.72,
-    "hca": 0.01586,
-    "b2b_atk_pct": 0.01318,
-    "b2b_def_pct": 0.01214,
-    "sigma_team": 12.965,
-    "rho_scores": 0.4099
+    "n_prior": 3.001,
+    "rating_half_life_jours": 65.52,
+    "blend_gp_plein": 25.76,
+    "hca": 0.01377,
+    "b2b_atk_pct": 0.01494,
+    "b2b_def_pct": 0.01224,
+    "sigma_team": 12.137,
+    "rho_scores": 0.3223,
+    "ff_blend": 0.508
   }
 }

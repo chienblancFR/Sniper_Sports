@@ -1,0 +1,71 @@
+========================================================================
+FOOT CLV — CARTE H-24 vs CLOSE + WALK-FORWARD
+========================================================================
+Échantillon joint : N=130,358
+Global brut (toutes lignes) : CLV=+0.032%  pct_pos=31.5%
+
+------------------------------------------------------------------------
+1) PAR TIER
+------------------------------------------------------------------------
+  Mid    N= 44251  CLV=+0.020%  pct+=34.7%
+  Niche  N= 35661  CLV=+0.021%  pct+=34.5%
+  Top    N= 50446  CLV=+0.050%  pct+=26.5%
+
+------------------------------------------------------------------------
+2) PAR MARCHÉ
+------------------------------------------------------------------------
+  spreads  N= 66584  CLV=+0.043%  pct+=32.7%
+  totals   N= 63774  CLV=+0.020%  pct+=30.2%
+
+------------------------------------------------------------------------
+3) PAR BANDE DE COTE
+------------------------------------------------------------------------
+  1.50-1.70    N=    70  CLV=-5.765%  pct+=4.3%
+  1.70-1.90    N= 48575  CLV=-0.986%  pct+=19.4%
+  1.90-2.10    N= 77942  CLV=+0.557%  pct+=37.9%
+  2.10-2.40    N=  3621  CLV=+2.260%  pct+=56.0%
+  2.40-3.50    N=    72  CLV=+12.935%  pct+=34.7%
+  autre        N=    78  CLV=-0.448%  pct+=3.8%
+
+------------------------------------------------------------------------
+4) POCHES LIGUE×MARCHÉ (bande cote, CLV≥0.1%, pct+≥33%, n≥200)
+------------------------------------------------------------------------
+  Ligue              Mkt           N      CLV    pct+
+  Série A Brésil     spreads    1955  +1.020%   47.3%
+  Serie B            spreads    2499  +0.979%   45.3%
+  MLS                spreads    2786  +0.942%   47.0%
+  Eliteserien        spreads    1241  +0.859%   43.6%
+  Allsvenskan        spreads    1082  +0.850%   45.1%
+  Eredivisie         spreads    2328  +0.777%   45.4%
+  MLS                totals     2585  +0.755%   45.1%
+  Süper Lig          spreads    2567  +0.755%   41.5%
+  LaLiga 2           spreads    3439  +0.752%   41.1%
+  Primeira Liga      spreads    2211  +0.745%   42.3%
+  Jupiler Pro        spreads    2329  +0.715%   39.5%
+  Eliteserien        totals     1144  +0.700%   42.6%
+  Championship       spreads    3789  +0.690%   43.7%
+  Premier League     spreads    3436  +0.647%   38.1%
+  Serie B            totals     2436  +0.626%   41.5%
+  Jupiler Pro        totals     2255  +0.615%   38.8%
+  LaLiga 2           totals     3241  +0.614%   39.8%
+  Championship       totals     3762  +0.588%   41.2%
+  Primeira Liga      totals     2111  +0.587%   39.8%
+  La Liga            spreads    3469  +0.585%   33.9%
+  Série A Brésil     totals     1861  +0.566%   40.7%
+  Süper Lig          totals     2450  +0.565%   39.6%
+  Eredivisie         totals     2240  +0.565%   42.8%
+  Serie A            spreads    3199  +0.540%   35.5%
+  Allsvenskan        totals     1084  +0.500%   40.9%
+  Premier League     totals     3243  +0.427%   33.6%
+
+------------------------------------------------------------------------
+5) WALK-FORWARD (baseline + score segment)
+------------------------------------------------------------------------
+  params: {'score_min': 0.003, 'cote_min': 1.9, 'cote_max': 2.4, 'min_segment_n': 80}
+  saison 2022: N=9923  CLV=+0.733%  pct+=40.7%
+  saison 2023: N=10806  CLV=+0.746%  pct+=40.8%
+  saison 2024: N=9956  CLV=+0.757%  pct+=38.6%
+  saison 2025: N=7706  CLV=+0.633%  pct+=36.9%
+  OVERALL WF: N=38391  CLV=+0.723%  pct+=39.4%
+
+Critère go paper : CLV moy > 0 et pct+ nettement > 50%.

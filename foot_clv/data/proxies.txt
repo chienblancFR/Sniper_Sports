@@ -1,0 +1,20 @@
+PROXIES CLV (foot_clv)
+============================================================
+name                    BT LIVE  description
+------------------------------------------------------------
+cote                     Y    Y  Cote décimale à la prise
+market                   Y    Y  spreads | totals
+h_val                    Y    Y  Ligne AH ou totale
+h_abs                    Y    Y  |ligne|
+ligue_id                 Y    Y  Championnat
+tier                     Y    Y  Top / Mid / Niche (efficacité marché)
+dow                      Y    Y  Jour de semaine du KO (0=lun)
+saison                   Y    Y  Saison API
+partner_vig              Y    Y  Marge 2-way no-vig à la prise (1/c1+1/c2-1)
+implied_p                Y    Y  1/cote prise
+steam_move_pct           N    Y  Δ cote vs snapshot antérieur / cote ref
+steam_avec_nous          N    Y  Move déjà dans le sens du côté pris
+heures_avant_ko          N    Y  Timing de prise (H-X)
+clv_ko                   Y    Y  LABEL cote_prise/cote_close - 1
+
+Règle anti-fuite : cote_cloture / clv_ko ne sont JAMAIS des features.

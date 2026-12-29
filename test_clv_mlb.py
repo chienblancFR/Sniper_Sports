@@ -187,7 +187,9 @@ def test_cycle_complet_du_bot():
             bot.FICHIER_FG, bot.FICHIER_F5 = os.path.join(d, "fg.csv"), os.path.join(d, "f5.csv")
             bot.FICHIERS_HISTORIQUE = [bot.FICHIER_FG, bot.FICHIER_F5]
             bot.FICHIER_SKIPS_MLB = os.path.join(d, "skips.csv")
+            bot.FICHIER_EVAL_MLB = os.path.join(d, "eval.csv")
             bot.publier_skips = lambda p: None
+            bot.publier_evaluations = lambda p: None
             bot.send_telegram = lambda *a, **k: None
             bot.get_weather_impact = lambda *a: 1.0
             bot.MIN_EDGE, bot.MAX_EDGE_FG, bot.MAX_EDGE_F5 = -1.0, 0.0, 0.0
@@ -207,6 +209,10 @@ def test_cycle_complet_du_bot():
             assert set(fg["Cote"]) <= {1.80, 2.15, 1.95}  # jamais la cote du lendemain
             for col in ("Mu_Utilise", "P_Brute", "P_Modele", "P_Novig", "Edge_Novig", "Park", "SP_Dom", "Lineup_Dom", "Kickoff"):
                 assert fg[col].notna().all() and j5[col].notna().all(), col
+            for journal in (fg, j5):
+                edge = journal["Edge"].astype(str).str.replace("%", "", regex=False).astype(float) / 100.0
+                p_pari = edge + 1.0 / journal["Cote"].astype(float)
+                assert ((journal["P_Modele"].astype(float) - p_pari).abs() < 0.015).all()
             assert (fg["SP_Inconnus"] == 1).all()
             assert sum("/events/" in u for u in urls) == 1  # cache F5 : un seul appel
 

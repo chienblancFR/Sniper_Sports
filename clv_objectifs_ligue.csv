@@ -1,0 +1,25 @@
+ligue_id,ligue,tier,n_ah,clv_ah,t_stat,cible_clv,min_n,clv_min_sig,statut,libelle,clv_ah_pct,cible_clv_pct,clv_min_sig_pct
+39,Premier League,Top,22,-0.007241176470588236,-1.39,0.0035,150,0.010453834911641834,⏳,échantillon faible (22/150),-0.72,0.35,1.05
+40,Championship,Mid,90,0.005025301204819277,1.65,0.0045,150,0.006077387930652079,🔄,CLV ok (90/150 paris),0.5,0.45,0.61
+61,Ligue 1,Top,29,0.008516000000000001,1.56,0.0035,150,0.01093487802096271,⏳,échantillon faible (29/150),0.85,0.35,1.09
+62,Ligue 2,Mid,0,,,0.005,120,,⏳,échantillon faible (0/120),,0.5,
+71,Série A Brésil,Niche,92,0.015018666666666668,3.11,0.005,100,0.009671383771107838,🔄,CLV ok (92/100 paris),1.5,0.5,0.97
+78,Bundesliga,Top,22,0.011094117647058824,1.37,0.0035,150,0.016222764239943052,⏳,échantillon faible (22/150),1.11,0.35,1.62
+79,Bundesliga 2,Mid,0,,,0.005,120,,⏳,échantillon faible (0/120),,0.5,
+88,Eredivisie,Mid,66,0.011678333333333336,2.33,0.005,120,0.010011155463281006,🔄,CLV ok (66/120 paris),1.17,0.5,1.0
+94,Primeira Liga,Mid,62,0.01599107142857143,2.69,0.005,120,0.011898126314115258,🔄,CLV ok (62/120 paris),1.6,0.5,1.19
+103,Eliteserien,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,
+106,Ekstraklasa,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,
+113,Allsvenskan,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,
+119,Superliga,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,
+135,Serie A,Top,28,0.013091666666666668,2.4,0.0035,150,0.01092310353431002,⏳,échantillon faible (28/150),1.31,0.35,1.09
+136,Serie B,Mid,59,0.017112244897959185,2.35,0.005,120,0.014535211331714,🔄,CLV ok (59/120 paris),1.71,0.5,1.45
+140,La Liga,Top,25,0.012944999999999998,1.98,0.0035,150,0.013060744518151368,⏳,échantillon faible (25/150),1.29,0.35,1.31
+141,LaLiga 2,Mid,0,,,0.005,120,,⏳,échantillon faible (0/120),,0.5,
+144,Jupiler Pro,Niche,109,0.005127835051546392,1.54,0.005,100,0.006641483411822939,⚠️,sous cible 0.50%,0.51,0.5,0.66
+179,Premiership,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,
+203,Süper Lig,Niche,142,-0.0003838709677419352,-0.14,0.005,100,0.0056204174209591425,❌,pas d'edge CLV,-0.04,0.5,0.56
+207,Super League,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,
+218,Bundesliga AT,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,
+253,MLS,Niche,0,,,0.0045,100,,⏳,échantillon faible (0/100),,0.45,
+307,Pro League,Niche,0,,,0.005,80,,⏳,échantillon faible (0/80),,0.5,

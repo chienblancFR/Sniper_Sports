@@ -179,6 +179,182 @@ def creer_graphique_pl_marche(
     return fig
 
 
+def stats_roi_1u(df: pd.DataFrame) -> dict:
+    """
+    ROI à mise plate (1 U par ticket GAGNÉ/PERDU) et IC 95 %.
+    IC = moyenne ± 1.96 × écart-type / √n. Indisponible sous 2 paris.
+    """
+    vide = {
+        "n": 0,
+        "roi_pct": None,
+        "ic_bas": None,
+        "ic_haut": None,
+        "traverse_zero": None,
+    }
+    if df is None or df.empty or "Result" not in df.columns or "Cote" not in df.columns:
+        return vide
+
+    sub = df[df["Result"].isin(["✅ GAGNÉ", "❌ PERDU"])]
+    cote = pd.to_numeric(sub["Cote"], errors="coerce")
+    ok = cote.notna() & (cote > 1.0)
+    sub = sub.loc[ok]
+    cote = cote.loc[ok]
+    n = int(len(sub))
+    if n == 0:
+        return vide
+
+    ret = pd.Series(-1.0, index=sub.index)
+    ret = ret.mask(sub["Result"].eq("✅ GAGNÉ"), cote - 1.0)
+    roi = float(ret.mean())
+    out = {
+        "n": n,
+        "roi_pct": roi * 100.0,
+        "ic_bas": None,
+        "ic_haut": None,
+        "traverse_zero": None,
+    }
+    if n < 2:
+        return out
+    se = float(ret.std(ddof=1)) / (n ** 0.5)
+    bas = (roi - 1.96 * se) * 100.0
+    haut = (roi + 1.96 * se) * 100.0
+    out["ic_bas"] = bas
+    out["ic_haut"] = haut
+    out["traverse_zero"] = bas <= 0.0 <= haut
+    return out
+
+
+def format_ic_roi_1u(stats: dict) -> str:
+    if not stats or stats.get("ic_bas") is None or stats.get("ic_haut") is None:
+        return "IC indisponible"
+    return f"{stats['ic_bas']:+.1f} % à {stats['ic_haut']:+.1f} %"
+
+
+def lecture_ic_roi_1u(stats: dict) -> str:
+    if not stats or stats.get("n", 0) == 0:
+        return "Aucun pari réglé"
+    if stats.get("traverse_zero") is None:
+        return "Moins de 2 paris : IC non calculé"
+    if stats["traverse_zero"]:
+        return "La fourchette contient 0 : le signe du ROI n’est pas établi"
+    if stats["ic_bas"] > 0:
+        return "Fourchette entièrement au-dessus de 0"
+    return "Fourchette entièrement sous 0"
+
+
+def tableau_roi_1u_par_marche(df: pd.DataFrame, col_marche: str = "Catégorie") -> pd.DataFrame:
+    if df is None or df.empty or col_marche not in df.columns:
+        return pd.DataFrame()
+    rows = []
+    for marche, sub in df.groupby(col_marche, dropna=False):
+        s = stats_roi_1u(sub)
+        if s["n"] == 0:
+            continue
+        rows.append({
+            "Marché": marche,
+            "Paris": s["n"],
+            "ROI 1 U %": round(s["roi_pct"], 2),
+            "IC 95 %": format_ic_roi_1u(s),
+            "Lecture": lecture_ic_roi_1u(s),
+        })
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values("Marché").reset_index(drop=True)
+
+
+def stats_clv_clev(df: pd.DataFrame) -> dict:
+    """
+    CLV brute = cote prise / cote de clôture − 1.
+    CLEV = cote prise × probabilité de clôture sans marge − 1 (colonne CLV_Novig).
+    Moyennes uniquement sur les clôtures relevées. CLEV absente si la colonne manque.
+    """
+    out = {"n_clv": 0, "clv_brute": None, "n_clev": 0, "clev": None}
+    if df is None or df.empty or "CLV_Fermeture" not in df.columns:
+        return out
+    rel = df.loc[masque_clv_ok(df)]
+    clv = pd.to_numeric(rel["CLV_Fermeture"], errors="coerce").dropna()
+    out["n_clv"] = int(len(clv))
+    if len(clv):
+        out["clv_brute"] = float(clv.mean())
+    if "CLV_Novig" in rel.columns:
+        clev = pd.to_numeric(rel["CLV_Novig"], errors="coerce").dropna()
+        out["n_clev"] = int(len(clev))
+        if len(clev):
+            out["clev"] = float(clev.mean())
+    return out
+
+
+def tableau_clev_par_horaire(df: pd.DataFrame) -> pd.DataFrame:
+    """CLEV des tickets selon l'heure de prise. Sert à séparer timing et paramètre."""
+    if df is None or df.empty or "Heures_Avant_KO" not in df.columns or "CLV_Novig" not in df.columns:
+        return pd.DataFrame()
+    sub = df.loc[masque_clv_ok(df)].copy()
+    sub["Heures_Avant_KO"] = pd.to_numeric(sub["Heures_Avant_KO"], errors="coerce")
+    sub["CLV_Novig"] = pd.to_numeric(sub["CLV_Novig"], errors="coerce")
+    sub["CLV_Fermeture"] = pd.to_numeric(sub.get("CLV_Fermeture"), errors="coerce")
+    sub = sub[sub["Heures_Avant_KO"].notna() & sub["CLV_Novig"].notna()]
+    if sub.empty:
+        return pd.DataFrame()
+    bornes = [0.0, 1.0, 2.0, 4.01]
+    labels = ["moins de 1 h", "1 h à 2 h", "2 h à 4 h"]
+    sub["Bande"] = pd.cut(sub["Heures_Avant_KO"], bins=bornes, labels=labels, right=False)
+    rows = []
+    for bande, part in sub.groupby("Bande", observed=False):
+        if part.empty:
+            continue
+        rows.append({
+            "Heure de prise": str(bande),
+            "Clôtures": int(len(part)),
+            "CLEV %": round(float(part["CLV_Novig"].mean()), 2),
+            "CLV brute %": round(float(part["CLV_Fermeture"].mean()), 2) if part["CLV_Fermeture"].notna().any() else None,
+        })
+    return pd.DataFrame(rows)
+
+
+def tableau_clev_checkpoints(df: pd.DataFrame) -> pd.DataFrame:
+    """CLEV de la même ligne à 180, 120, 60 et 30 min, contre la même clôture."""
+    if df is None or df.empty or "CLV_OK" not in df.columns:
+        return pd.DataFrame()
+    ok = df["CLV_OK"].astype(str).str.upper().str.strip().eq("OUI")
+    sub = df.loc[ok]
+    rows = []
+    for cp, label in ((180, "180 min"), (120, "120 min"), (60, "60 min"), (30, "30 min")):
+        col = f"CLEV_T{cp}"
+        if col not in sub.columns:
+            continue
+        clev = pd.to_numeric(sub[col], errors="coerce").dropna()
+        if clev.empty:
+            continue
+        clv_col = f"CLV_T{cp}"
+        clv = pd.to_numeric(sub[clv_col], errors="coerce").dropna() if clv_col in sub.columns else pd.Series(dtype=float)
+        rows.append({
+            "Point avant match": label,
+            "Lignes": int(len(clev)),
+            "CLEV %": round(float(clev.mean()), 2),
+            "CLV brute %": round(float(clv.mean()), 2) if len(clv) else None,
+        })
+    return pd.DataFrame(rows)
+
+
+def tableau_clv_clev_par_marche(df: pd.DataFrame, col_marche: str = "Catégorie") -> pd.DataFrame:
+    if df is None or df.empty or col_marche not in df.columns or "CLV_Fermeture" not in df.columns:
+        return pd.DataFrame()
+    rows = []
+    for marche, sub in df.groupby(col_marche, dropna=False):
+        s = stats_clv_clev(sub)
+        rows.append({
+            "Marché": marche,
+            "Paris": int(len(sub)),
+            "Clôtures": s["n_clv"],
+            "CLV brute %": round(s["clv_brute"], 2) if s["clv_brute"] is not None else None,
+            "CLEV %": round(s["clev"], 2) if s["clev"] is not None else None,
+            "CLEV n": s["n_clev"],
+        })
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values("Marché").reset_index(drop=True)
+
+
 def masque_clv_ok(df: pd.DataFrame) -> pd.Series:
     """Tickets dont la clôture a été relevée. Sans CLV_OK (journal 2026) : CLV non nulle."""
     clv = pd.to_numeric(df["CLV_Fermeture"], errors="coerce")
@@ -216,10 +392,18 @@ def preparer_calibration_mlb(df_termines: pd.DataFrame) -> pd.DataFrame:
     else:
         return pd.DataFrame()
 
-    # Edge journalisé en points de % (ex. 8.5) → fraction
+    # Proba qui a servi au pari : Edge + 1/cote. Après Platt, P_Modele doit
+    # être cette même proba. On ne renormalise pas les deux côtés.
     out["p_model"] = (edge / 100.0) + (1.0 / out["Cote"])
-    if "P_Modele" in out.columns:  # proba journalisée (hors push), plus exacte
-        out["p_model"] = pd.to_numeric(out["P_Modele"], errors="coerce").fillna(out["p_model"])
+    if "P_Modele" in out.columns:
+        p_journal = pd.to_numeric(out["P_Modele"], errors="coerce")
+        # Journaux 2026 P0 : P_Modele hors push, très proche de Edge+1/cote.
+        # On ne le reprend que s'il colle à la proba du pari.
+        proche = p_journal.notna() & ((p_journal - out["p_model"]).abs() <= 0.02)
+        out.loc[proche, "p_model"] = p_journal[proche]
+    out["p_brut"] = float("nan")
+    if "P_Brute" in out.columns:
+        out["p_brut"] = pd.to_numeric(out["P_Brute"], errors="coerce")
     out["p_close"] = float("nan")
     if "P_Close_Novig" in out.columns:
         out["p_close"] = pd.to_numeric(out["P_Close_Novig"], errors="coerce").where(masque_clv_ok(out))
@@ -227,6 +411,25 @@ def preparer_calibration_mlb(df_termines: pd.DataFrame) -> pd.DataFrame:
     out["outcome"] = (out["Result"] == "✅ GAGNÉ").astype(float)
     out["edge_pct"] = edge
     return out
+
+
+def preparer_calibration_evaluations(df: pd.DataFrame) -> pd.DataFrame:
+    """Lignes évaluées réglées → p_model / p_brut / outcome. Push exclus."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    need = {"Resultat", "P_Modele_Derniere", "P_Brute_Derniere", "Marche"}
+    if not need.issubset(df.columns):
+        return pd.DataFrame()
+    out = df.copy()
+    out["Resultat"] = out["Resultat"].astype(str).str.upper()
+    out = out[out["Resultat"].isin(["GAGNE", "PERDU"])].copy()
+    if out.empty:
+        return out
+    out["p_model"] = pd.to_numeric(out["P_Modele_Derniere"], errors="coerce")
+    out["p_brut"] = pd.to_numeric(out["P_Brute_Derniere"], errors="coerce")
+    out["outcome"] = (out["Resultat"] == "GAGNE").astype(float)
+    out["Categorie"] = out["Marche"]
+    return out[out["p_model"].between(0.05, 0.95)]
 
 
 def calculer_brier_score(df_cal: pd.DataFrame) -> float | None:

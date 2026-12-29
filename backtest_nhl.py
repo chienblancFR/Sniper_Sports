@@ -152,6 +152,11 @@ def _assembler_cotes_book(rows: list[tuple], home_abbr: str, away_abbr: str) -> 
                 cotes["cote_pl_home"] = price
             elif nhl._outcome_est_equipe(outcome, away_full):
                 cotes["cote_pl_away"] = price
+        elif market == "spreads" and nhl._est_puck_line_plus_15(point):
+            if nhl._outcome_est_equipe(outcome, home_full):
+                cotes["cote_pl_home_plus"] = price
+            elif nhl._outcome_est_equipe(outcome, away_full):
+                cotes["cote_pl_away_plus"] = price
         elif market == "totals":
             cut = nhl._arrondir_cut(point)
             side = str(outcome).capitalize()
@@ -164,11 +169,12 @@ def _assembler_cotes_book(rows: list[tuple], home_abbr: str, away_abbr: str) -> 
 
 def _extraire_puckline(cotes_book: dict) -> dict | None:
     pl = {}
-    if "cote_pl_home" in cotes_book:
-        pl["cote_pl_home"] = cotes_book["cote_pl_home"]
-    if "cote_pl_away" in cotes_book:
-        pl["cote_pl_away"] = cotes_book["cote_pl_away"]
-    return pl if pl else None
+    for key in ("cote_pl_home", "cote_pl_away", "cote_pl_home_plus", "cote_pl_away_plus"):
+        if key in cotes_book:
+            pl[key] = cotes_book[key]
+    if "cote_pl_home" not in pl and "cote_pl_away" not in pl:
+        return None
+    return pl
 
 
 def _contexte_calendrier_bt(games_avant: dict, date_str: str, home: str, away: str) -> tuple:
@@ -1132,6 +1138,8 @@ def simuler_saison(
             kelly_mult=1.0, gp_moyen_match=gp_moyen,
             kelly_param_mult=1.0,
         )
+        if nhl.NHL_OU_SHADOW_ACTIF:
+            candidats = [c for c in candidats if c.get("marche") != "OU"]
         paris_retenus = nhl._selectionner_paris(candidats)
         if not paris_retenus:
             skipped["pas_edge"] += 1

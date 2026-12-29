@@ -94,11 +94,13 @@ TENNIS_BEST_OF_DEFAULT = _i("TENNIS_BEST_OF_DEFAULT", "3")
 TENNIS_EDGE_MIN = _f("TENNIS_EDGE_MIN", "0.03")
 TENNIS_DRY_RUN = _b("TENNIS_DRY_RUN", "true")
 TENNIS_BANKROLL = _f("TENNIS_BANKROLL", "1000")
+# false = 1 ML + 1 O/U max par match (meilleur edge) — évite Under 22 + 22.5 corrélés
+TENNIS_TOUS_CANDIDATS = _b("TENNIS_TOUS_CANDIDATS", False)
 # Scan Odds API : tip dans ≤ N h (observation ; edges hors prise loggés)
 TENNIS_SCAN_HEURES_AVANCE = _f("TENNIS_SCAN_HEURES_AVANCE", "18")
-# Prise paper : tip entre MIN et MAX heures (sweet spot ~3–6 h)
-TENNIS_PRISE_HEURES_MAX = _f("TENNIS_PRISE_HEURES_MAX", "6")
-TENNIS_PRISE_HEURES_MIN = _f("TENNIS_PRISE_HEURES_MIN", "3")
+# Prise paper : tip entre MIN et MAX heures (fenêtre early 6–18 h)
+TENNIS_PRISE_HEURES_MAX = _f("TENNIS_PRISE_HEURES_MAX", "18")
+TENNIS_PRISE_HEURES_MIN = _f("TENNIS_PRISE_HEURES_MIN", "6")
 # Filet de sécurité : jamais de prise dans les N min avant tip
 TENNIS_MINUTES_AVANT_TIP = _f("TENNIS_MINUTES_AVANT_TIP", "10")
 
@@ -172,14 +174,43 @@ TENNIS_FATIGUE_SCALE = _f("TENNIS_FATIGUE_SCALE", "0.015")
 TENNIS_FATIGUE_MIN_THRESH = _f("TENNIS_FATIGUE_MIN_THRESH", "120")
 TENNIS_FATIGUE_REST_DAYS = _f("TENNIS_FATIGUE_REST_DAYS", "2")
 
-# --- Vague A7 : CLV paper (pré-tip only, comme NHL/NBA) ---
+# --- Vague A7 : CLV paper (pré-match, parité NHL + secours NBA) ---
 TENNIS_CLV_TRACK = _b("TENNIS_CLV_TRACK", True)
-# Écart max relatif prise→close ; au-delà = blowout live ignoré / réparé
-TENNIS_CLV_MAX_DEV_REL = _f("TENNIS_CLV_MAX_DEV_REL", "0.35")
-# Règlement auto ML dans la boucle sniper (scores Odds API completed)
+# Écart max relatif prise→close (NHL ~0.45) ; au-delà = blowout live ignoré
+TENNIS_CLV_MAX_DEV_REL = _f("TENNIS_CLV_MAX_DEV_REL", "0.45")
+# Gel CLV sur état ESPN PRE/LIVE/POST (comme NHL gameState) ; sinon horloge tip
+TENNIS_CLV_USE_ESPN_STATE = _b("TENNIS_CLV_USE_ESPN_STATE", True)
+# Secours Odds API historical tip−N min si jamais tracké en pré-match
+TENNIS_CLV_HISTORIQUE_ACTIF = _b("TENNIS_CLV_HISTORIQUE_ACTIF", True)
+TENNIS_CLV_HISTORIQUE_MINUTES = _f("TENNIS_CLV_HISTORIQUE_MINUTES", "5")
+# Boucle sniper : poll plus serré si tip dans ≤ N min (dernière cote avant gel)
+TENNIS_CLV_NEAR_TIP_MINUTES = _f("TENNIS_CLV_NEAR_TIP_MINUTES", "20")
+TENNIS_CLV_NEAR_TIP_SECONDS = _f("TENNIS_CLV_NEAR_TIP_SECONDS", "60")
+# Règlement auto dans la boucle sniper
 TENNIS_AUTO_SETTLE = _b("TENNIS_AUTO_SETTLE", True)
-# Fenêtre scores API (jours) pour régler les paris EN ATTENTE
+# Fenêtre scores Odds API (jours) pour ML — max 3
 TENNIS_SETTLE_DAYS_FROM = _i("TENNIS_SETTLE_DAYS_FROM", "3")
+# O/U jeux (+ secours ML) via scoreboard ESPN public
+TENNIS_SETTLE_ESPN = _b("TENNIS_SETTLE_ESPN", True)
+# Overlay Elo/fatigue depuis ESPN quand Sackmann est en retard
+TENNIS_ESPN_OVERLAY = _b("TENNIS_ESPN_OVERLAY", True)
+# Backfill ESPN depuis max(Sackmann) − overlap (jours)
+TENNIS_ESPN_BACKFILL_DAYS = _i("TENNIS_ESPN_BACKFILL_DAYS", "150")
+# Pas d'échantillonnage scoreboard historique (jours)
+TENNIS_ESPN_STEP_DAYS = _i("TENNIS_ESPN_STEP_DAYS", "5")
+# Overlay stats service via API-Tennis (clé API_TENNIS_KEY)
+TENNIS_API_TENNIS_SERVE = _b("TENNIS_API_TENNIS_SERVE", True)
+# Backfill serve API-Tennis (jours) — trial : rester raisonnable
+TENNIS_API_TENNIS_BACKFILL_DAYS = _i("TENNIS_API_TENNIS_BACKFILL_DAYS", "21")
+TENNIS_API_TENNIS_CHUNK_DAYS = _i("TENNIS_API_TENNIS_CHUNK_DAYS", "2")
+# Cotes Pncl via API-Tennis si Odds API n'a pas l'ATP (ex. 250s)
+TENNIS_API_TENNIS_ODDS = _b("TENNIS_API_TENNIS_ODDS", True)
+# Horizon fixtures/odds API-Tennis (jours calendaires)
+TENNIS_API_TENNIS_ODDS_DAYS = _i("TENNIS_API_TENNIS_ODDS_DAYS", "2")
+# Fuseau event_time API-Tennis → UTC (tournois EU)
+TENNIS_API_TENNIS_ODDS_TZ = os.environ.get(
+    "TENNIS_API_TENNIS_ODDS_TZ", "Europe/Paris"
+).strip() or "Europe/Paris"
 
 
 SURFACES = ("Hard", "Clay", "Grass", "Carpet")

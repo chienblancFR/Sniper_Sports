@@ -1950,7 +1950,7 @@ def _miroir_csv_legacy(csv_path: str) -> None:
 
 
 SNAPSHOTS_CSV_NOM = "snapshots_foot.csv"
-FOOT_SNAPSHOTS_EXPORT_JOURS = float(os.environ.get("FOOT_SNAPSHOTS_EXPORT_JOURS", "7"))
+FOOT_SNAPSHOTS_EXPORT_JOURS = float(os.environ.get("FOOT_SNAPSHOTS_EXPORT_JOURS", "90"))
 FOOT_SNAPSHOTS_EXPORT_MIN = float(os.environ.get("FOOT_SNAPSHOTS_EXPORT_MIN", "60"))
 _dernier_export_snapshots = 0.0
 

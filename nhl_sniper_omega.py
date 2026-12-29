@@ -26,6 +26,17 @@ except ImportError:
 
 load_project_env("nhl")
 
+from skips_journal import (
+    actualiser_clv as skips_actualiser_clv,
+    chemin_skips,
+    enregistrer_skip,
+    marquer_pris as skips_marquer_pris,
+    publier_skips,
+    regler_skips,
+    skips_actif,
+    skips_edge_min_pct,
+)
+
 # ==========================================
 # ⚙️ CONFIGURATION GLOBALE
 # ==========================================
@@ -60,6 +71,8 @@ FICHIER_JOURNAL = (
     if os.path.isdir(PA_DATA_DIR)
     else JOURNAL_NOM
 )
+SKIPS_NOM_NHL = "journal_skips_nhl.csv"
+FICHIER_SKIPS_NHL = chemin_skips(SKIPS_NOM_NHL)
 BANKROLL_INITIALE = float(os.environ.get("NHL_BANKROLL", "1000.0"))
 NHL_SEASON = int(os.environ.get("NHL_SEASON", "2027"))
 EDGE_MINIMUM = float(os.environ.get("NHL_EDGE_MIN", "0.02"))
@@ -120,7 +133,14 @@ NHL_EDGE_OU_BANDS = _parser_edge_bands(os.environ.get("NHL_EDGE_OU_BANDS", "3-5,
 # Edge min dédié OU (fraction, ex. 0.04 = 4%)
 NHL_EDGE_MIN_OU = float(os.environ.get("NHL_EDGE_MIN_OU", "0.04"))
 # Cap du poids modèle sur totaux (≤ trust global → plus de shrink marché O/U)
-NHL_OU_TRUST_CAP = float(os.environ.get("NHL_OU_TRUST_CAP", "0.50"))
+NHL_OU_TRUST_CAP = float(os.environ.get("NHL_OU_TRUST_CAP", "0.30"))
+# true = calculer l'OU et logger les skips, sans pari paper (ranking totaux insuffisant)
+NHL_OU_SHADOW_ACTIF = _env_bool("NHL_OU_SHADOW_ACTIF", True)
+# Lambdas sur xG all-situations (évite 5v5+PP trop bas + scale OU 1.25)
+NHL_LAMBDA_ALL_SITUATIONS = _env_bool("NHL_LAMBDA_ALL_SITUATIONS", True)
+_TEAM_BLEND_KEYS = (
+    "xGF_per_game", "xGA_per_game", "xGF_all", "xGA_all", "xGF_PP", "xGA_PK", "fo_pct",
+)
 KELLY_FRACTION = float(os.environ.get("NHL_KELLY_FRACTION", "0.25"))
 KELLY_FRACTION_GARDIEN_INCERTAIN = float(os.environ.get("NHL_KELLY_GARDIEN", "0.125"))
 NHL_KELLY_DYNAMIQUE_ACTIF = _env_bool("NHL_KELLY_DYNAMIQUE_ACTIF", True)
@@ -166,9 +186,13 @@ NHL_GSAX_SHRINK_MIN_GAMES = int(os.environ.get("NHL_GSAX_SHRINK_MIN_GAMES", "1")
 NHL_TEAM_RECENT_WINDOW = int(os.environ.get("NHL_TEAM_RECENT_WINDOW", "10"))
 NHL_TEAM_RECENT_GP_PLEIN = float(os.environ.get("NHL_TEAM_RECENT_GP_PLEIN", "10"))
 NHL_MARCHE_SHRINK_ACTIF = _env_bool("NHL_MARCHE_SHRINK_ACTIF", True)
-NHL_MODEL_TRUST_MIN = float(os.environ.get("NHL_MODEL_TRUST_MIN", "0.55"))
-NHL_MODEL_TRUST_MAX = float(os.environ.get("NHL_MODEL_TRUST_MAX", "0.80"))
+NHL_MODEL_TRUST_MIN = float(os.environ.get("NHL_MODEL_TRUST_MIN", "0.35"))
+NHL_MODEL_TRUST_MAX = float(os.environ.get("NHL_MODEL_TRUST_MAX", "0.50"))
 NHL_MODEL_TRUST_GP_PLEIN = float(os.environ.get("NHL_MODEL_TRUST_GP_PLEIN", "20"))
+# Si le Brier récent du bot est pire que celui de la cote prise → moins de poids modèle
+NHL_TRUST_BRIER_ADAPTIF = _env_bool("NHL_TRUST_BRIER_ADAPTIF", True)
+NHL_TRUST_BRIER_MIN_PARIS = int(os.environ.get("NHL_TRUST_BRIER_MIN_PARIS", "20"))
+NHL_TRUST_BRIER_MULT = float(os.environ.get("NHL_TRUST_BRIER_MULT", "0.70"))
 NHL_RHO_MIN_MATCHS = int(os.environ.get("NHL_RHO_MIN_MATCHS", "30"))
 NHL_RHO_INTERVAL_MATCHS = int(os.environ.get("NHL_RHO_INTERVAL_MATCHS", "20"))
 NHL_EMPTY_NET_MIN_MATCHS = int(os.environ.get("NHL_EMPTY_NET_MIN_MATCHS", "60"))
@@ -984,11 +1008,17 @@ def _parser_team_stats_csv(texte):
         if team not in teams_dict:
             teams_dict[team] = {
                 "team": team, "xGF_per_game": 0.0, "xGA_per_game": 0.0,
+                "xGF_all": 0.0, "xGA_all": 0.0,
                 "xGF_PP": 0.0, "xGA_PK": 0.0, "games_played": 0,
                 "fo_pct": 0.5,
             }
         gp = max(float(row.get("games_played", 1)), 1)
-        if sit == "5on5":
+        if sit == "all":
+            teams_dict[team]["xGF_all"] = round(float(row.get(col_for, 0) or 0) / gp, 3)
+            teams_dict[team]["xGA_all"] = round(float(row.get(col_against, 0) or 0) / gp, 3)
+            if not teams_dict[team]["games_played"]:
+                teams_dict[team]["games_played"] = int(gp)
+        elif sit == "5on5":
             teams_dict[team]["xGF_per_game"] = round(float(row.get(col_for, 0) or 0) / gp, 3)
             teams_dict[team]["xGA_per_game"] = round(float(row.get(col_against, 0) or 0) / gp, 3)
             teams_dict[team]["games_played"] = int(gp)
@@ -1001,7 +1031,13 @@ def _parser_team_stats_csv(texte):
             teams_dict[team]["xGF_PP"] = round(float(row.get(col_for, 0) or 0) / gp, 3)
         elif sit == "4on5":
             teams_dict[team]["xGA_PK"] = round(float(row.get(col_against, 0) or 0) / gp, 3)
-    return list(teams_dict.values())
+    teams = list(teams_dict.values())
+    for team in teams:
+        if team.get("xGF_all", 0) <= 0:
+            team["xGF_all"] = round(team.get("xGF_per_game", 0) + team.get("xGF_PP", 0), 3)
+        if team.get("xGA_all", 0) <= 0:
+            team["xGA_all"] = round(team.get("xGA_per_game", 0) + team.get("xGA_PK", 0), 3)
+    return teams
 
 
 def _shrink_special_teams(teams):
@@ -1055,7 +1091,7 @@ def _blend_team_stats(teams_courant, teams_precedent, poids_courant):
             blended.append(team)
             continue
         merged = {"team": ab, "games_played": team.get("games_played", 0)}
-        for key in ("xGF_per_game", "xGA_per_game", "xGF_PP", "xGA_PK", "fo_pct"):
+        for key in _TEAM_BLEND_KEYS:
             v_n = team.get(key, 0.0)
             v_n1 = prev.get(key, v_n)
             prec = 4 if key == "fo_pct" else 3
@@ -1088,7 +1124,7 @@ def _regression_vers_ligue(teams, regression):
     r = min(max(float(regression), 0.0), 1.0)
     if r <= 0 or not teams:
         return [dict(t) for t in teams]
-    keys = ("xGF_per_game", "xGA_per_game", "xGF_PP", "xGA_PK", "fo_pct")
+    keys = _TEAM_BLEND_KEYS
     means = {}
     for key in keys:
         vals = [t.get(key) for t in teams if t.get(key) is not None]
@@ -1160,7 +1196,7 @@ def _blend_team_recent_form(teams, teams_recent):
         if not recent or gp_fenetre <= 0:
             continue
         w = min(1.0, gp_fenetre / NHL_TEAM_RECENT_GP_PLEIN) if NHL_TEAM_RECENT_GP_PLEIN > 0 else 1.0
-        for key in ("xGF_per_game", "xGA_per_game", "xGF_PP", "xGA_PK", "fo_pct"):
+        for key in _TEAM_BLEND_KEYS:
             base_val = team.get(key, 0.0)
             recent_val = recent.get(key, base_val)
             team[key] = round(w * recent_val + (1.0 - w) * base_val, 3 if key != "fo_pct" else 4)
@@ -1227,7 +1263,7 @@ def _parser_gbg_vers_matchs(texte, seasons):
             continue
         team = (row.get("team") or "").strip()
         sit = (row.get("situation") or "").strip()
-        if sit not in ("5on5", "5on4", "4on5") or not team:
+        if sit not in ("all", "5on5", "5on4", "4on5") or not team:
             continue
         game_id = row.get("gameId") or row.get("game_id")
         date_str = _normaliser_date_iso(
@@ -1246,6 +1282,8 @@ def _parser_gbg_vers_matchs(texte, seasons):
                 "opponent": (row.get("opponent") or row.get("opposingTeam") or "").strip(),
                 "xgf_55": 0.0,
                 "xga_55": 0.0,
+                "xgf_all": 0.0,
+                "xga_all": 0.0,
                 "xgf_pp": 0.0,
                 "xga_pk": 0.0,
                 "fo_won": 0.0,
@@ -1254,7 +1292,10 @@ def _parser_gbg_vers_matchs(texte, seasons):
         )
         if not match["opponent"]:
             match["opponent"] = (row.get("opponent") or row.get("opposingTeam") or "").strip()
-        if sit == "5on5":
+        if sit == "all":
+            match["xgf_all"] += float(row.get(col_for, 0) or 0)
+            match["xga_all"] += float(row.get(col_against, 0) or 0)
+        elif sit == "5on5":
             match["xgf_55"] += float(row.get(col_for, 0) or 0)
             match["xga_55"] += float(row.get(col_against, 0) or 0)
             match["fo_won"] += float(row.get("faceOffsWonFor", 0) or 0)
@@ -1274,8 +1315,10 @@ def _cumul_vers_stats_equipe(team, cumul, teams_n1_map=None):
             return dict(teams_n1_map[team])
         return {
             "team": team,
-            "xGF_per_game": 2.8,
-            "xGA_per_game": 2.8,
+            "xGF_per_game": 2.1,
+            "xGA_per_game": 2.1,
+            "xGF_all": 3.1,
+            "xGA_all": 3.1,
             "xGF_PP": 0.55,
             "xGA_PK": 0.55,
             "fo_pct": 0.5,
@@ -1283,10 +1326,14 @@ def _cumul_vers_stats_equipe(team, cumul, teams_n1_map=None):
         }
 
     fo_total = cumul["fo_won"] + cumul["fo_lost"]
+    xgf_all = cumul.get("xgf_all", 0.0) or (cumul["xgf_55"] + cumul["xgf_pp"])
+    xga_all = cumul.get("xga_all", 0.0) or (cumul["xga_55"] + cumul["xga_pk"])
     stats = {
         "team": team,
         "xGF_per_game": round(cumul["xgf_55"] / gp, 3),
         "xGA_per_game": round(cumul["xga_55"] / gp, 3),
+        "xGF_all": round(xgf_all / gp, 3),
+        "xGA_all": round(xga_all / gp, 3),
         "xGF_PP": round(cumul["xgf_pp"] / gp, 3),
         "xGA_PK": round(cumul["xga_pk"] / gp, 3),
         "fo_pct": round(cumul["fo_won"] / fo_total, 4) if fo_total > 0 else 0.5,
@@ -1296,7 +1343,7 @@ def _cumul_vers_stats_equipe(team, cumul, teams_n1_map=None):
         w = min(1.0, gp / NHL_BLEND_GP_PLEIN)
         if w < 1.0:
             prev = teams_n1_map[team]
-            for key in ("xGF_per_game", "xGA_per_game", "xGF_PP", "xGA_PK", "fo_pct"):
+            for key in _TEAM_BLEND_KEYS:
                 stats[key] = round(
                     w * stats[key] + (1.0 - w) * prev.get(key, stats[key]),
                     4 if key == "fo_pct" else 3,
@@ -1321,6 +1368,8 @@ def _build_pit_index_from_gbg(matchs, teams_n1=None):
             "gp": 0,
             "xgf_55": 0.0,
             "xga_55": 0.0,
+            "xgf_all": 0.0,
+            "xga_all": 0.0,
             "xgf_pp": 0.0,
             "xga_pk": 0.0,
             "fo_won": 0.0,
@@ -1337,6 +1386,8 @@ def _build_pit_index_from_gbg(matchs, teams_n1=None):
             cumul["gp"] += 1
             cumul["xgf_55"] += game["xgf_55"]
             cumul["xga_55"] += game["xga_55"]
+            cumul["xgf_all"] += game.get("xgf_all", 0.0)
+            cumul["xga_all"] += game.get("xga_all", 0.0)
             cumul["xgf_pp"] += game["xgf_pp"]
             cumul["xga_pk"] += game["xga_pk"]
             cumul["fo_won"] += game["fo_won"]
@@ -1360,8 +1411,13 @@ def _ecrire_pit_cache_meta(meta):
         json.dump(meta, f)
 
 
+PIT_CACHE_SCHEMA = 2  # 2 = xG all-situations dans les snapshots PIT
+
+
 def _pit_cache_est_frais(meta, season):
     if not meta or meta.get("season") != season:
+        return False
+    if int(meta.get("schema") or 1) != PIT_CACHE_SCHEMA:
         return False
     date_txt = meta.get("date_fetched")
     if not date_txt:
@@ -1407,6 +1463,7 @@ def construire_index_pit_moneypuck(season=None, teams_n1=None, force=False):
 
     _ecrire_pit_cache_meta({
         "season": season,
+        "schema": PIT_CACHE_SCHEMA,
         "date_fetched": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "nb_matchs": len(matchs),
         "index": index,
@@ -3055,6 +3112,9 @@ def lire_nb_ou_dispersion():
 
 def lire_ou_mu_scale():
     """Facteur d'échelle sur μ totaux (NB O/U uniquement)."""
+    # All-situations : μ déjà au niveau des buts réels — ignorer le 1.25 calibré 5v5+PP
+    if NHL_LAMBDA_ALL_SITUATIONS:
+        return float(NHL_OU_MU_SCALE_DEFAULT)
     return float(lire_rho_meta().get("ou_mu_scale", NHL_OU_MU_SCALE_DEFAULT))
 
 
@@ -3713,7 +3773,13 @@ def calculate_master_odds_v4(
         prob_en = lire_prob_en_dynamique()
     prob_tie = min(max(float(prob_tie), 0.0), 0.30)
     prob_en = min(max(float(prob_en), 0.0), 0.40)
-    league_avg_5v5 = sum(t['xGF_per_game'] for t in teams_data) / len(teams_data)
+    use_all = bool(NHL_LAMBDA_ALL_SITUATIONS) and all(
+        float(t.get("xGF_all") or 0) > 0 and float(t.get("xGA_all") or 0) > 0
+        for t in teams_data
+    )
+    rate_for = "xGF_all" if use_all else "xGF_per_game"
+    rate_against = "xGA_all" if use_all else "xGA_per_game"
+    league_avg_xg = sum(t[rate_for] for t in teams_data) / len(teams_data)
     league_avg_pp = sum(t['xGF_PP'] for t in teams_data) / len(teams_data)
     safe_league_pp = max(league_avg_pp, 0.01)
     fo_vals = [t.get("fo_pct", 0.5) for t in teams_data if t.get("fo_pct", 0) > 0]
@@ -3724,10 +3790,10 @@ def calculate_master_odds_v4(
     if not home or not away: return None
 
     # HIA calibré (le xG utilisé intègre déjà la forme récente via get_team_stats)
-    home_xgf = home['xGF_per_game'] * (1.0 + hia)
-    home_xga = home['xGA_per_game'] * (1.0 - hia)
-    away_xgf = away['xGF_per_game']
-    away_xga = away['xGA_per_game']
+    home_xgf = home[rate_for] * (1.0 + hia)
+    home_xga = home[rate_against] * (1.0 - hia)
+    away_xgf = away[rate_for]
+    away_xga = away[rate_against]
 
     home_xgf, home_xga = _apply_faceoff_possession_adj(
         home_xgf, home_xga, home.get("fo_pct", league_fo_pct), league_fo_pct,
@@ -3766,16 +3832,25 @@ def calculate_master_odds_v4(
         home_pp_att = round(home_pp_att * mult_pp, 3)
         away_pp_att = round(away_pp_att * mult_pp, 3)
 
-    lam_home_5v5 = (home_xgf / league_avg_5v5) * (away_xga / league_avg_5v5) * league_avg_5v5
-    lam_away_5v5 = (away_xgf / league_avg_5v5) * (home_xga / league_avg_5v5) * league_avg_5v5
-    lam_home_pp = (home_pp_att / safe_league_pp) * (away_pk_def / safe_league_pp) * safe_league_pp
-    lam_away_pp = (away_pp_att / safe_league_pp) * (home_pk_def / safe_league_pp) * safe_league_pp
+    lam_home_base = (home_xgf / league_avg_xg) * (away_xga / league_avg_xg) * league_avg_xg
+    lam_away_base = (away_xgf / league_avg_xg) * (home_xga / league_avg_xg) * league_avg_xg
+    if use_all:
+        # PP déjà dans le xG all-situations — l'arbitre ne module qu'une part calibrée
+        if referee_pp_mult != 1.0:
+            ref_scale = 1.0 + lire_pp_lam_share() * (referee_pp_mult - 1.0)
+            lam_home_base *= ref_scale
+            lam_away_base *= ref_scale
+        lam_home_pp = 0.0
+        lam_away_pp = 0.0
+    else:
+        lam_home_pp = (home_pp_att / safe_league_pp) * (away_pk_def / safe_league_pp) * safe_league_pp
+        lam_away_pp = (away_pp_att / safe_league_pp) * (home_pk_def / safe_league_pp) * safe_league_pp
 
     gsax_mult = lire_gsax_lam_mult()
     adj_gsax_away = gsax_per_60_vers_lambda(away_gsax) * gsax_mult
     adj_gsax_home = gsax_per_60_vers_lambda(home_gsax) * gsax_mult
-    final_lam_home = max(lam_home_5v5 + lam_home_pp - adj_gsax_away, 0.1)
-    final_lam_away = max(lam_away_5v5 + lam_away_pp - adj_gsax_home, 0.1)
+    final_lam_home = max(lam_home_base + lam_home_pp - adj_gsax_away, 0.1)
+    final_lam_away = max(lam_away_base + lam_away_pp - adj_gsax_home, 0.1)
 
     # Matrice initiale Poisson + Dixon-Coles
     matrice_brute = [[0.0]*12 for _ in range(12)]
@@ -3893,15 +3968,54 @@ def _proba_no_vig_2way(cote_a, cote_b):
     return inv_a / total, inv_b / total
 
 
+def _mult_trust_brier_marche():
+    """Réduit le trust si les probas pariées battent moins bien le Brier que la cote prise."""
+    if not NHL_TRUST_BRIER_ADAPTIF:
+        return 1.0
+    if not os.path.exists(FICHIER_JOURNAL):
+        return 1.0
+    try:
+        with open(FICHIER_JOURNAL, "r", encoding="utf-8") as f:
+            rows = [
+                r for r in csv.DictReader(f)
+                if r.get("Statut") in ("GAGNÉ", "PERDU")
+            ]
+        if len(rows) < NHL_TRUST_BRIER_MIN_PARIS:
+            return 1.0
+        recents = rows[-NHL_KELLY_BRIER_FENETRE:]
+        brier_m, brier_b, n = 0.0, 0.0, 0
+        for r in recents:
+            try:
+                p_m = 1.0 / float(r.get("Vraie_Cote_Bot") or 0)
+                p_b = 1.0 / float(r.get("Cote_Prise") or 0)
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+            if not (0.01 < p_m < 0.99 and 0.01 < p_b < 0.99):
+                continue
+            y = 1.0 if str(r.get("Statut", "")).startswith("GAG") else 0.0
+            brier_m += (p_m - y) ** 2
+            brier_b += (p_b - y) ** 2
+            n += 1
+        if n < NHL_TRUST_BRIER_MIN_PARIS:
+            return 1.0
+        if (brier_m / n) > (brier_b / n) + 0.005:
+            return max(0.40, min(1.0, NHL_TRUST_BRIER_MULT))
+        return 1.0
+    except Exception:
+        return 1.0
+
+
 def _poids_confiance_modele(gp_moyen):
     """
     Poids accordé au modèle (vs marché no-vig) : croît avec la maturité de
     l'échantillon courant (GP moyen des deux équipes), plafonné à GP_PLEIN.
     """
     if NHL_MODEL_TRUST_GP_PLEIN <= 0:
-        return NHL_MODEL_TRUST_MAX
-    part_gp = min(1.0, max(gp_moyen, 0.0) / NHL_MODEL_TRUST_GP_PLEIN)
-    return NHL_MODEL_TRUST_MIN + (NHL_MODEL_TRUST_MAX - NHL_MODEL_TRUST_MIN) * part_gp
+        w = NHL_MODEL_TRUST_MAX
+    else:
+        part_gp = min(1.0, max(gp_moyen, 0.0) / NHL_MODEL_TRUST_GP_PLEIN)
+        w = NHL_MODEL_TRUST_MIN + (NHL_MODEL_TRUST_MAX - NHL_MODEL_TRUST_MIN) * part_gp
+    return max(0.15, min(0.85, w * _mult_trust_brier_marche()))
 
 
 def _edge_minimum_dynamique(gp_moyen, gardiens_confirmes=True):
@@ -3964,6 +4078,14 @@ def _blend_proba_marche(prob_modele_a, prob_modele_b, cote_marche_a, cote_marche
     if total <= 0:
         return prob_modele_a, prob_modele_b
     return blend_a / total, blend_b / total
+
+
+def _blend_proba_side(prob_modele, cote_side, cote_oppose, w_modele):
+    """Blend une proba de côté avec le no-vig du marché complémentaire (−1.5 / +1.5)."""
+    no_vig_side, _ = _proba_no_vig_2way(cote_side, cote_oppose)
+    if no_vig_side is None:
+        return prob_modele
+    return w_modele * float(prob_modele) + (1.0 - w_modele) * no_vig_side
 
 
 def _appliquer_coherence_marches(cotes):
@@ -4043,14 +4165,27 @@ def shrink_cotes_vers_marche(cotes_vraies, cotes_bookmaker, cotes_puckline, gp_m
         resultat["cote_1"] = round(1 / max(p1, 0.001), 2)
         resultat["cote_2"] = round(1 / max(p2, 0.001), 2)
 
-    if cotes_puckline and "cote_pl_home" in cotes_puckline and "cote_pl_away" in cotes_puckline:
-        p_home, p_away = _blend_proba_marche(
-            cotes_vraies["prob_pl_home"], cotes_vraies["prob_pl_away"],
-            cotes_puckline["cote_pl_home"], cotes_puckline["cote_pl_away"], w,
-        )
-        resultat["prob_pl_home"], resultat["prob_pl_away"] = p_home, p_away
-        resultat["cote_pl_home"] = round(1 / max(p_home, 0.001), 2)
-        resultat["cote_pl_away"] = round(1 / max(p_away, 0.001), 2)
+    # Puck line : le marché 2-way est −1.5 / +1.5, pas −1.5 domicile vs −1.5 extérieur.
+    # Pinnacle cote en général un seul −1.5 (favori) ; l'autre côté est le +1.5 adverse.
+    if cotes_puckline:
+        if "cote_pl_home" in cotes_puckline and "cote_pl_away_plus" in cotes_puckline:
+            p_home = _blend_proba_side(
+                cotes_vraies["prob_pl_home"],
+                cotes_puckline["cote_pl_home"],
+                cotes_puckline["cote_pl_away_plus"],
+                w,
+            )
+            resultat["prob_pl_home"] = min(max(p_home, 0.001), 0.999)
+            resultat["cote_pl_home"] = round(1 / resultat["prob_pl_home"], 2)
+        if "cote_pl_away" in cotes_puckline and "cote_pl_home_plus" in cotes_puckline:
+            p_away = _blend_proba_side(
+                cotes_vraies["prob_pl_away"],
+                cotes_puckline["cote_pl_away"],
+                cotes_puckline["cote_pl_home_plus"],
+                w,
+            )
+            resultat["prob_pl_away"] = min(max(p_away, 0.001), 0.999)
+            resultat["cote_pl_away"] = round(1 / resultat["prob_pl_away"], 2)
 
     if cotes_bookmaker and "totals" in cotes_bookmaker:
         w_ou = w
@@ -4286,6 +4421,10 @@ def _est_puck_line_moins_15(point):
     return _float_proche(point, -1.5)
 
 
+def _est_puck_line_plus_15(point):
+    return _float_proche(point, 1.5)
+
+
 def _parse_pinnacle_game(game):
     """Extrait h2h, totals et puck line (-1.5) d'un match Pinnacle."""
     if not game.get("bookmakers"):
@@ -4314,11 +4453,17 @@ def _parse_pinnacle_game(game):
                 cotes["totals"][point][side] = o["price"]
         elif market["key"] == "spreads":
             for o in market["outcomes"]:
-                if _est_puck_line_moins_15(o["point"]):
+                point = o.get("point")
+                if _est_puck_line_moins_15(point):
                     if _outcome_est_equipe(o["name"], home_full):
                         cotes["cote_pl_home"] = o["price"]
                     elif _outcome_est_equipe(o["name"], away_full):
                         cotes["cote_pl_away"] = o["price"]
+                elif _est_puck_line_plus_15(point):
+                    if _outcome_est_equipe(o["name"], home_full):
+                        cotes["cote_pl_home_plus"] = o["price"]
+                    elif _outcome_est_equipe(o["name"], away_full):
+                        cotes["cote_pl_away_plus"] = o["price"]
     if "cote_1" not in cotes or "cote_2" not in cotes:
         return None
     return cotes
@@ -4671,11 +4816,12 @@ def get_real_live_odds_puckline(home_team_abbrev, away_team_abbrev, odds_cache=N
     if not cotes:
         return None
     pl = {}
-    if "cote_pl_home" in cotes:
-        pl["cote_pl_home"] = cotes["cote_pl_home"]
-    if "cote_pl_away" in cotes:
-        pl["cote_pl_away"] = cotes["cote_pl_away"]
-    return pl if pl else None
+    for key in ("cote_pl_home", "cote_pl_away", "cote_pl_home_plus", "cote_pl_away_plus"):
+        if key in cotes:
+            pl[key] = cotes[key]
+    if "cote_pl_home" not in pl and "cote_pl_away" not in pl:
+        return None
+    return pl
 
 
 def _choisir_meilleur_pari(candidats):
@@ -4739,13 +4885,14 @@ def _construire_candidats_pari(
         _ajouter("ML", f"Victoire {m['away_team']}", inv, cotes_bookmaker["cote_2"], cotes_vraies["cote_2"])
 
     if "PL" in NHL_MARCHES_ACTIFS and cotes_puckline:
-        if "cote_pl_home" in cotes_puckline:
+        # Sans le +1.5 adverse, le shrink PL est impossible et l'edge brut vs Pinnacle explose.
+        if "cote_pl_home" in cotes_puckline and "cote_pl_away_plus" in cotes_puckline:
             inv = calculate_kelly(cotes_vraies["prob_pl_home"], cotes_puckline["cote_pl_home"], **kelly_kw)
             _ajouter(
                 "PL", f"Puck Line {m['home_team']} -1.5", inv,
                 cotes_puckline["cote_pl_home"], cotes_vraies["cote_pl_home"],
             )
-        if "cote_pl_away" in cotes_puckline:
+        if "cote_pl_away" in cotes_puckline and "cote_pl_home_plus" in cotes_puckline:
             inv = calculate_kelly(cotes_vraies["prob_pl_away"], cotes_puckline["cote_pl_away"], **kelly_kw)
             _ajouter(
                 "PL", f"Puck Line {m['away_team']} -1.5", inv,
@@ -5056,12 +5203,22 @@ def _executer_opportunite(opp):
         + (" [DRY RUN]" if NHL_DRY_RUN else "")
     )
 
-    envoyer_alerte(
-        m["away_team"], g_ext, m["home_team"], g_dom,
-        best_pari["cote_vraie"], best_pari["inv"], best_pari["type"],
-        dry_run=NHL_DRY_RUN,
-    )
+    try:
+        envoyer_alerte(
+            m["away_team"], g_ext, m["home_team"], g_dom,
+            best_pari["cote_vraie"], best_pari["inv"], best_pari["type"],
+            dry_run=NHL_DRY_RUN,
+            cote_pinnacle=best_pari.get("cote_book"),
+            start_utc=m.get("start_utc"),
+            lam_ext=(cotes_vraies or {}).get("lam_away"),
+            lam_dom=(cotes_vraies or {}).get("lam_home"),
+            b2b_home=opp.get("home_b2b"),
+            b2b_away=opp.get("away_b2b"),
+        )
+    except Exception as e:
+        log_nhl(f"⚠️ Alerte Telegram non envoyée : {e}", level="warning")
     # Paper : journal même en DRY_RUN (CLV / P&L / stats saison)
+    skips_marquer_pris(FICHIER_SKIPS_NHL, "NHL", str(m.get("game_id") or ""), best_pari["type"])
     enregistrer_transaction(
         id_match, m["away_team"], m["home_team"], best_pari["type"],
         best_pari["cote_vraie"], cotes_vraies, best_pari["inv"], best_pari["cote_book"],
@@ -5212,24 +5369,118 @@ def enregistrer_transaction(
         writer.writerow(row)
     publier_journal_dashboard()
 
-def envoyer_alerte(ext, g_ext, dom, g_dom, vraie_cote_pari, investissement, type_pari, dry_run=False):
+def _md_escape(valeur):
+    """Échappe les caractères Markdown Telegram dans un champ dynamique."""
+    texte = "n/d" if valeur is None else str(valeur)
+    for car in ("\\", "_", "*", "`", "["):
+        texte = texte.replace(car, "\\" + car)
+    return texte
+
+
+def _fmt_nd(valeur, decimales=None):
+    if valeur is None or valeur == "":
+        return "n/d"
+    try:
+        if decimales is None:
+            return str(valeur)
+        return f"{float(valeur):.{int(decimales)}f}"
+    except (TypeError, ValueError):
+        return "n/d"
+
+
+def _proba_pct_depuis_cote(cote):
+    try:
+        c = float(cote)
+    except (TypeError, ValueError):
+        return None
+    if c <= 1.0:
+        return None
+    return 100.0 / c
+
+
+def _formater_puck_paris(start_utc):
+    """Heure du puck en Europe/Paris. n/d si start_utc absent ou illisible."""
+    dt = _parse_utc(start_utc)
+    if dt is None:
+        return "n/d"
+    try:
+        from zoneinfo import ZoneInfo
+        local = dt.astimezone(ZoneInfo("Europe/Paris"))
+    except Exception:
+        return "n/d"
+    return local.strftime("%d/%m %H:%M") + " Paris"
+
+
+def _oui_non_b2b(flag):
+    if flag is None:
+        return "n/d"
+    return "OUI" if bool(flag) else "NON"
+
+
+def construire_message_alerte(
+    ext, g_ext, dom, g_dom, vraie_cote_pari, investissement, type_pari, dry_run=False,
+    cote_pinnacle=None, start_utc=None, lam_ext=None, lam_dom=None,
+    b2b_home=None, b2b_away=None,
+):
+    """Construit le texte Telegram d'un pari NHL, sans envoi réseau."""
+    inv = investissement or {}
+    statut = inv.get("statut_gardiens", "CONFIRMÉ")
+    alerte_gardien = (
+        "✅ Gardiens Confirmés" if statut == "CONFIRMÉ" else "🛡️ GARDIENS PROBABLES (Mise / 2)"
+    )
+    prefix = "🧪 **[DRY RUN — SIMULATION]**\n\n" if dry_run else ""
+    p_modele = _proba_pct_depuis_cote(vraie_cote_pari)
+    p_pin = _proba_pct_depuis_cote(cote_pinnacle)
+    p_modele_txt = "n/d" if p_modele is None else f"{p_modele:.1f}%"
+    p_pin_txt = "n/d" if p_pin is None else f"{p_pin:.1f}%"
+    edge_txt = _fmt_nd(inv.get("edge"))
+    kelly_txt = _fmt_nd(inv.get("pct_bankroll"))
+    mise_txt = _fmt_nd(inv.get("mise"))
+    msg = (
+        prefix
+        + "🚨 **SNIPER NHL DÉCLENCHÉ** 🚨\n\n"
+        + f"{_md_escape(ext)} @ {_md_escape(dom)}\n"
+        + f"Puck : {_formater_puck_paris(start_utc)}\n"
+        + f"Loc: 🏟️ **{_md_escape(dom)}** ({_md_escape(g_dom)})\n"
+        + f"Vis: ✈️ **{_md_escape(ext)}** ({_md_escape(g_ext)})\n"
+        + f"ℹ️ Statut : {alerte_gardien}\n"
+        + f"B2B : {_md_escape(dom)} {_oui_non_b2b(b2b_home)} | {_md_escape(ext)} {_oui_non_b2b(b2b_away)}\n"
+        + "──────────────\n"
+        + f"🎯 **ORDRE : PARIER {_md_escape(type_pari)}**\n"
+        + f"Pinnacle : {_fmt_nd(cote_pinnacle)}\n"
+        + f"📊 True Odds: {_fmt_nd(vraie_cote_pari)}\n"
+        + f"Modèle {p_modele_txt} vs Pinnacle {p_pin_txt}\n"
+        + f"🔥 Edge : **+{edge_txt}%**\n"
+        + f"Lambdas : {_md_escape(ext)} {_fmt_nd(lam_ext, 3)} | {_md_escape(dom)} {_fmt_nd(lam_dom, 3)}\n"
+        + f"⚖️ Kelly : **{kelly_txt}%**\n"
+        + f"💵 **MISE : {mise_txt} €**"
+    )
+    if dry_run:
+        msg += "\n──────────────\n_(Paper / DRY RUN — journal écrit, pas de mise réelle)_"
+    return msg
+
+
+def envoyer_alerte(
+    ext, g_ext, dom, g_dom, vraie_cote_pari, investissement, type_pari, dry_run=False,
+    cote_pinnacle=None, start_utc=None, lam_ext=None, lam_dom=None,
+    b2b_home=None, b2b_away=None,
+):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log_nhl("⚠️ Telegram non configuré — alerte non envoyée.", level="warning")
         return
-    statut = investissement.get('statut_gardiens', 'CONFIRMÉ')
-    alerte_gardien = "✅ Gardiens Confirmés" if statut == "CONFIRMÉ" else "🛡️ GARDIENS PROBABLES (Mise / 2)"
-    prefix = "🧪 **[DRY RUN — SIMULATION]**\n\n" if dry_run else ""
-    msg = prefix + f"🚨 **SNIPER NHL DÉCLENCHÉ** 🚨\n\nLoc: 🏟️ **{dom}** ({g_dom})\nVis: ✈️ **{ext}** ({g_ext})\n"
-    msg += f"ℹ️ Statut : {alerte_gardien}\n──────────────\n"
-    msg += f"🎯 **ORDRE : PARIER {type_pari}**\n🔥 Edge : **+{investissement['edge']}%**\n⚖️ Kelly : **{investissement['pct_bankroll']}%**\n"
-    msg += f"💵 **MISE : {investissement['mise']} €**\n──────────────\n📊 True Odds: {vraie_cote_pari}"
-    if dry_run:
-        msg += "\n\n_(Paper / DRY RUN — journal écrit, pas de mise réelle)_"
-    requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-        json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"},
-        timeout=10,
+    msg = construire_message_alerte(
+        ext, g_ext, dom, g_dom, vraie_cote_pari, investissement, type_pari, dry_run=dry_run,
+        cote_pinnacle=cote_pinnacle, start_utc=start_utc, lam_ext=lam_ext, lam_dom=lam_dom,
+        b2b_home=b2b_home, b2b_away=b2b_away,
     )
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"},
+            timeout=10,
+        )
+    except Exception as e:
+        log_nhl(f"⚠️ Erreur Telegram alerte : {e}", level="warning")
 
 
 def _extraire_cote_clv(home_abbr, away_abbr, type_pari, cote_actuelle, odds_cache=None):
@@ -5340,8 +5591,9 @@ def traquer_et_actualiser_clv():
                 raw_id = row.get("ID_Match") or ""
                 game_id = raw_id.split("|")[0].split("_")[0]
                 etat = _etat_match_nhl(game_id) if game_id else None
-                # Ne plus bouger la closing une fois le match commencé / fini
-                if etat and etat not in ETATS_MATCH_PRIORITAIRES:
+                # Figer dès que le match n'est plus pré-match. Si l'état NHL
+                # est inconnu, ne pas rafraîchir (évite une cote live).
+                if etat not in ETATS_MATCH_PRIORITAIRES:
                     rows.append(row)
                     continue
                 ext, dom, type_pari = row["Visiteur"], row["Local"], row["Pari"]
@@ -5391,6 +5643,127 @@ def calculer_bankroll_dynamique(capital_de_base=1000.0):
 # ==========================================
 # 7. BOUCLE DE SCANNAGE PRINCIPALE
 # ==========================================
+def _journaliser_ecartes_nhl(m, cotes_vraies, cotes_book, cotes_pl, retenus, candidats, raison_gate=None, edges_ok=None):
+    if not skips_actif("NHL") or not cotes_vraies or not cotes_book:
+        return
+    retenus = set(retenus or [])
+    candidats = set(candidats or [])
+    edges_ok = set(edges_ok or candidats)
+    emin = skips_edge_min_pct("NHL")
+    gid = str(m.get("game_id") or "")
+
+    def _edge(prob, cote):
+        try:
+            p, c = float(prob), float(cote)
+        except (TypeError, ValueError):
+            return None
+        if c <= 1.0:
+            return None
+        return (p - 1.0 / c) * 100.0
+
+    def _log(marche, pari, prob, cote, vraie=None):
+        if pari in retenus:
+            return
+        edge = _edge(prob, cote)
+        if edge is None:
+            return
+        if raison_gate:
+            raison = raison_gate
+        elif NHL_OU_SHADOW_ACTIF and marche == "OU" and pari in edges_ok:
+            raison = "OU_SHADOW"
+        elif pari in edges_ok and pari not in candidats:
+            raison = "STEAM"
+        elif pari in candidats:
+            raison = "SELECTION"
+        else:
+            raison = "EDGE_SOUS_SEUIL"
+        enregistrer_skip(
+            FICHIER_SKIPS_NHL, sport="NHL", id_match=gid, pari=pari, raison=raison,
+            cote_ref=cote, edge_pct=edge, kickoff=m.get("start_utc") or "",
+            exterieur=m.get("away_team") or "", domicile=m.get("home_team") or "",
+            marche=marche, vraie_cote=vraie, edge_min_pct=emin,
+        )
+
+    if "ML" in NHL_MARCHES_ACTIFS:
+        _log("ML", f"Victoire {m['home_team']}", cotes_vraies.get("prob_1"), cotes_book.get("cote_1"), cotes_vraies.get("cote_1"))
+        _log("ML", f"Victoire {m['away_team']}", cotes_vraies.get("prob_2"), cotes_book.get("cote_2"), cotes_vraies.get("cote_2"))
+    if "PL" in NHL_MARCHES_ACTIFS and cotes_pl:
+        if "cote_pl_home" in cotes_pl:
+            _log("PL", f"Puck Line {m['home_team']} -1.5", cotes_vraies.get("prob_pl_home"), cotes_pl.get("cote_pl_home"), cotes_vraies.get("cote_pl_home"))
+        if "cote_pl_away" in cotes_pl:
+            _log("PL", f"Puck Line {m['away_team']} -1.5", cotes_vraies.get("prob_pl_away"), cotes_pl.get("cote_pl_away"), cotes_vraies.get("cote_pl_away"))
+    if "OU" in NHL_MARCHES_ACTIFS:
+        for cut, prices in (cotes_book.get("totals") or {}).items():
+            cut_a = _arrondir_cut(cut)
+            _, p_over = _trouver_cle_float(cotes_vraies.get("prob_over_cuts") or {}, cut_a)
+            _, p_under = _trouver_cle_float(cotes_vraies.get("prob_under_cuts") or {}, cut_a)
+            if "Over" in prices and p_over is not None:
+                _log("OU", f"OVER {cut_a}", p_over, prices["Over"])
+            if "Under" in prices and p_under is not None:
+                _log("OU", f"UNDER {cut_a}", p_under, prices["Under"])
+    publier_skips(FICHIER_SKIPS_NHL)
+
+
+def _maj_suivi_skips_nhl():
+    if not skips_actif("NHL"):
+        return
+    odds_cache = fetch_all_pinnacle_odds()
+
+    def _close(row):
+        try:
+            from skips_journal import kickoff_passe
+            if kickoff_passe(row.get("Kickoff") or ""):
+                return None
+        except Exception:
+            pass
+        cote = _extraire_cote_clv(
+            row.get("Domicile"), row.get("Exterieur"), row.get("Pari"),
+            row.get("Cote_CLV"), odds_cache,
+        )
+        try:
+            c = float(cote)
+        except (TypeError, ValueError):
+            return None
+        return c if c > 1.0 else None
+
+    skips_actualiser_clv(FICHIER_SKIPS_NHL, _close)
+
+    def _settle(row):
+        gid = str(row.get("ID_Match") or "").split("|")[0]
+        res = get_match_result(gid)
+        if not res:
+            return None
+        score_v, score_d = res
+        pari = row.get("Pari") or ""
+        ext, dom = row.get("Exterieur"), row.get("Domicile")
+        gagne, push = False, False
+        if "Victoire" in pari:
+            gagne = (score_d > score_v and dom in pari) or (score_v > score_d and ext in pari)
+        elif "Puck Line" in pari:
+            gagne = (score_d - score_v >= 2 and dom in pari) or (score_v - score_d >= 2 and ext in pari)
+        elif "OVER" in pari or "UNDER" in pari:
+            cut = float(pari.split(" ")[1])
+            total = score_d + score_v
+            if abs(total - cut) < 1e-9:
+                push = True
+            elif "OVER" in pari:
+                gagne = total > cut
+            else:
+                gagne = total < cut
+        cote = float(row.get("Cote_Ref") or 0)
+        if push:
+            return {"statut": "PUSH_FICTIF", "resultat": "PUSH", "pl": "0.00", "score_ext": score_v, "score_dom": score_d}
+        pl = round(cote - 1.0, 2) if gagne else -1.0
+        return {
+            "statut": "GAGNE_FICTIF" if gagne else "PERDU_FICTIF",
+            "resultat": "GAGNE" if gagne else "PERDU",
+            "pl": f"{pl:.2f}", "score_ext": score_v, "score_dom": score_d,
+        }
+
+    regler_skips(FICHIER_SKIPS_NHL, _settle)
+    publier_skips(FICHIER_SKIPS_NHL)
+
+
 def run_sniper():
     mode = "DRY RUN (simulation)" if NHL_DRY_RUN else "LIVE"
     log_nhl(f"🤖 Lancement Sniper NHL — mode {mode}")
@@ -5464,6 +5837,10 @@ def run_sniper():
         )
     if "OU" in NHL_MARCHES_ACTIFS and NHL_OU_TRUST_CAP > 0:
         log_nhl(f"📉 Shrink totaux — trust modèle plafonné à {NHL_OU_TRUST_CAP:.2f}")
+    if NHL_LAMBDA_ALL_SITUATIONS:
+        log_nhl("📐 Lambdas all-situations — xG MoneyPuck situation=all (PP déjà inclus, scale OU=1)")
+    if NHL_OU_SHADOW_ACTIF and "OU" in NHL_MARCHES_ACTIFS:
+        log_nhl("👻 OU shadow — totaux calculés et loggés en skips, aucun pari paper")
     if NHL_BLEND_GP_PLEIN > 0:
         log_nhl(f"🔀 Blend MoneyPuck N/prior jusqu'à {NHL_BLEND_GP_PLEIN:.0f} GP moyen/ligue")
     if NHL_PROJ_PRIOR_ACTIF:
@@ -5492,6 +5869,7 @@ def run_sniper():
         log_nhl(
             f"⚖️ Shrinkage marché actif — confiance modèle {NHL_MODEL_TRUST_MIN:.0%} à 0 GP → "
             f"{NHL_MODEL_TRUST_MAX:.0%} à {NHL_MODEL_TRUST_GP_PLEIN:.0f}+ GP (reste : no-vig Pinnacle)"
+            + (" | trust Brier adaptatif" if NHL_TRUST_BRIER_ADAPTIF else "")
         )
     if NHL_EDGE_DYNAMIQUE_ACTIF:
         log_nhl(
@@ -5631,6 +6009,7 @@ def run_sniper():
             nb_attente = compter_paris_en_attente()
             log_nhl(f"🕵️ Tracking CLV ({nb_attente} pari(s) en attente)...")
             traquer_et_actualiser_clv()
+            _maj_suivi_skips_nhl()
 
             bankroll_actuelle = calculer_bankroll_dynamique(BANKROLL_INITIALE)
             log_nhl(f"💰 Capital Dynamique Disponible : {bankroll_actuelle} €")
@@ -5726,12 +6105,12 @@ def run_sniper():
                     )
 
                 gardiens_verrouilles = gardiens_sont_confirmes(m["game_id"], source_roster)
-                if NHL_ATTENDRE_GARDIENS_CONFIRMES and not gardiens_verrouilles:
+                attente_gardiens = NHL_ATTENDRE_GARDIENS_CONFIRMES and not gardiens_verrouilles
+                if attente_gardiens:
                     log_nhl(
                         f"⏳ Attente confirmation gardiens — {m['away_team']} @ {m['home_team']} "
                         f"(source={source_roster}) — aucun pari tant que CONFIRMED / boxscore"
                     )
-                    continue
 
                 home_b2b = m['home_team'] in equipes_en_b2b_hier
                 away_b2b = m['away_team'] in equipes_en_b2b_hier
@@ -5776,6 +6155,16 @@ def run_sniper():
                 )
                 away_base['xGF_per_game'], away_base['xGA_per_game'] = adj_xgf_ext, adj_xga_ext
                 home_base['xGF_per_game'], home_base['xGA_per_game'] = adj_xgf_dom, adj_xga_dom
+                if away_base.get("xGF_all"):
+                    away_base["xGF_all"], away_base["xGA_all"] = apply_star_absence_penalty(
+                        m['away_team'], away_base['xGF_all'], away_base['xGA_all'],
+                        absents_ext, stars_vip,
+                    )
+                if home_base.get("xGF_all"):
+                    home_base["xGF_all"], home_base["xGA_all"] = apply_star_absence_penalty(
+                        m['home_team'], home_base['xGF_all'], home_base['xGA_all'],
+                        absents_dom, stars_vip,
+                    )
 
                 referee_names = get_game_referees(m["game_id"])
                 ref_pp_mult, ref_info = compute_referee_pp_multiplier(referee_names)
@@ -5844,6 +6233,9 @@ def run_sniper():
                         kelly_param_mult=kelly_param_mult,
                         confiance_detail=confiance_detail,
                     )
+                    edges_ok = [c.get("type") for c in candidats]
+                    if NHL_OU_SHADOW_ACTIF:
+                        candidats = [c for c in candidats if c.get("marche") != "OU"]
                     candidats = filtrer_candidats_line_movement(
                         m["game_id"], candidats, m, gardiens_verrouilles,
                         gp_moyen=gp_moyen_match,
@@ -5852,7 +6244,16 @@ def run_sniper():
                         m["game_id"], candidats, m, gardiens_verrouilles,
                         gp_moyen=gp_moyen_match,
                     )
-                    paris_retenus = _selectionner_paris(candidats)
+                    paris_retenus = [] if attente_gardiens else _selectionner_paris(candidats)
+                    _journaliser_ecartes_nhl(
+                        m, cotes_vraies, cotes_bookmaker, cotes_puckline,
+                        [p.get("type") for p in paris_retenus],
+                        [c.get("type") for c in candidats],
+                        raison_gate="GARDIENS" if attente_gardiens else None,
+                        edges_ok=edges_ok,
+                    )
+                    if attente_gardiens:
+                        continue
                     for pari in paris_retenus:
                         id_signal = _cle_notification_pari(m["game_id"], pari["type"])
                         if match_deja_notifie(id_signal):

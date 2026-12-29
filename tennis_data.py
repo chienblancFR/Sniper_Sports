@@ -300,6 +300,38 @@ def maybe_refresh_sackmann(*, force: bool = False) -> list[int]:
     # Garantit aussi les années historiques manquantes (sans re-download)
     download_atp_years(years_from_env(), force=False)
     download_atp_years(to_force, force=True)
+    # Diagnostic : miroir souvent en retard vs tournoi live
+    for y in to_force:
+        path = sackmann_dir() / f"atp_matches_{y}.csv"
+        if not path.is_file():
+            continue
+        max_d = 0
+        try:
+            with path.open(encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    try:
+                        max_d = max(max_d, int(row.get("tourney_date") or 0))
+                    except ValueError:
+                        pass
+        except OSError:
+            continue
+        if max_d:
+            try:
+                last = datetime.strptime(str(max_d), "%Y%m%d")
+                lag_days = (datetime.now() - last).days
+                print(
+                    f"[sackmann] atp_matches_{y}.csv max_tourney_date={max_d} "
+                    f"(lag ~{lag_days}j vs aujourd'hui)",
+                    flush=True,
+                )
+                if lag_days > 21:
+                    print(
+                        "[sackmann] ATTENTION: miroir en retard — Elo/service "
+                        "sans matchs recents (Shanghai etc.). Settle O/U via ESPN.",
+                        flush=True,
+                    )
+            except ValueError:
+                pass
     return to_force
 
 

@@ -164,6 +164,61 @@ def test_extraire_cote_clv_spread_absente_fallback():
     assert val == "1.91"
 
 
+def test_extraire_cote_clv_spread_ligne_proche():
+    """Ligne prise -4.5 absente à la clôture, close à -5.0 → match toléré (approx)."""
+    from nba_sniper import _extraire_cote_clv_nba as extr
+    cache = {("BOS", "LAL"): {
+        "home": "BOS", "away": "LAL",
+        "spreads": {-5.0: {"home": 1.88, "away": 1.94}}, "totals": {},
+    }}
+    val, meta = extr("BOS", "LAL", "BOS -4.5", None, cache, retourner_meta=True)
+    assert val == "1.88"
+    assert meta["exact"] is False
+    assert meta["ligne_cloture"] == -5.0
+
+
+def test_extraire_cote_clv_total_ligne_proche_away_side():
+    cache = {("BOS", "LAL"): {
+        "home": "BOS", "away": "LAL",
+        "spreads": {}, "totals": {225.5: {"over": 1.91, "under": 1.91}},
+    }}
+    val, meta = _extraire_cote_clv_nba("BOS", "LAL", "UNDER 224.5", None, cache, retourner_meta=True)
+    assert val == "1.91"
+    assert meta["exact"] is False
+
+
+def test_lookup_prix_ligne_hors_tolerance():
+    from nba_sniper import _lookup_prix_ligne_nba
+    prix, L, exact = _lookup_prix_ligne_nba({-7.0: {"home": 1.9, "away": 1.9}}, -4.5, "home", tolerance=1.0)
+    assert prix is None and L is None and exact is False
+
+
+def test_calculer_clv_ligne_spread_home_meilleur_numero():
+    """Prise home -4.5, close -5.5 → +1.0 pt (meilleur numéro)."""
+    from nba_sniper import calculer_clv_ligne_nba
+    close = {"spreads": {-5.5: {"home": 1.91, "away": 1.91}}, "totals": {}}
+    assert calculer_clv_ligne_nba("BOS -4.5", "BOS", "LAL", close) == 1.0
+
+
+def test_calculer_clv_ligne_spread_away_pire_numero():
+    """Prise away +4.5 (home -4.5), close home -5.5 → -1.0 pt."""
+    from nba_sniper import calculer_clv_ligne_nba
+    close = {"spreads": {-5.5: {"home": 1.91, "away": 1.91}}, "totals": {}}
+    assert calculer_clv_ligne_nba("LAL +4.5", "BOS", "LAL", close) == -1.0
+
+
+def test_calculer_clv_ligne_total_over_under():
+    from nba_sniper import calculer_clv_ligne_nba
+    close = {"spreads": {}, "totals": {226.5: {"over": 1.9, "under": 1.9}}}
+    assert calculer_clv_ligne_nba("OVER 224.5", "BOS", "LAL", close) == 2.0
+    assert calculer_clv_ligne_nba("UNDER 224.5", "BOS", "LAL", close) == -2.0
+
+
+def test_calculer_clv_ligne_ml_none():
+    from nba_sniper import calculer_clv_ligne_nba
+    assert calculer_clv_ligne_nba("Victoire BOS", "BOS", "LAL", {"cote_1": 1.7, "spreads": {}, "totals": {}}) is None
+
+
 def main():
     tests = [
         test_tricode_nom_complet,
@@ -182,6 +237,13 @@ def main():
         test_extraire_cote_clv_moneyline,
         test_extraire_cote_clv_total,
         test_extraire_cote_clv_spread_absente_fallback,
+        test_extraire_cote_clv_spread_ligne_proche,
+        test_extraire_cote_clv_total_ligne_proche_away_side,
+        test_lookup_prix_ligne_hors_tolerance,
+        test_calculer_clv_ligne_spread_home_meilleur_numero,
+        test_calculer_clv_ligne_spread_away_pire_numero,
+        test_calculer_clv_ligne_total_over_under,
+        test_calculer_clv_ligne_ml_none,
     ]
     failed = 0
     for t in tests:

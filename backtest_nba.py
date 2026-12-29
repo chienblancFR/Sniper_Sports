@@ -29,7 +29,8 @@ Usage :
 Limites documentées (v1, voir le plan `sniper_nba_value_bets`) :
   - Pas de line movement / steam (pas d'historique snapshots intra-cycle)
   - Pas de gate lineups / proxy absences ESPN (live only dans `nba_sniper.py` —
-    pas d'archives PIT ESPN historiques pour le walk-forward)
+    pas d'archives PIT ESPN historiques pour le walk-forward). Documenté shadow-only.
+  - Scoring/pace récent, sigma incertitude, Platt, edge no-vig : parité via nba_sniper.
   - Cotes Pinnacle historiques : snapshot H-X avant tip-off par match (repli H-1 / H-0.5)
   - Résultats des matchs dérivés des box scores `nba_api` (teamgamelogs, déjà PIT-safe côté
     moteur) ; tip-off exact (`start_utc`) via `ScheduleLeagueV2` (bucketing des snapshots cotes)
@@ -43,12 +44,14 @@ import asyncio
 import csv
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import aiohttp
 
@@ -65,6 +68,12 @@ if hasattr(sys.stdout, "reconfigure"):
 # Import bot live — logique métier partagée (parité stricte)
 import nba_sniper as nba
 import nba_params
+
+# Le tune et le walk-forward restent sur la formule sauf demande explicite :
+# 100k tirages × des milliers de matchs × Nelder-Mead rendrait le backtest inutilisable.
+NBA_BT_SIM_ACTIF = os.environ.get("NBA_BT_SIM_ACTIF", "false").strip().lower() in ("1", "true", "yes", "oui")
+if not NBA_BT_SIM_ACTIF:
+    nba.NBA_SIM_ACTIF = False
 
 DB_PATH = os.environ.get("NBA_BT_DB", "backtest_nba.db")
 RESULTS_CSV = os.environ.get("NBA_BT_RESULTS_CSV", "backtest_nba_results.csv")
@@ -568,7 +577,9 @@ def simuler_saison(conn: sqlite3.Connection, season: int, bankroll: float) -> tu
             home, away, date_utc, season_year=season, lignes_spread=lignes_spread, lignes_total=lignes_total,
         )
         gp_moyen = (probas["rating_home"].get("gp", 0) + probas["rating_away"].get("gp", 0)) / 2.0
-        probas_shrink = nba.shrink_probabilites_vers_marche_nba(probas, cotes_match, gp_moyen)
+        # Absences / lineups : live only (pas d'archives PIT injuries). Scoring, sigma, Platt : parité.
+        probas_cal = nba.calibrer_probabilites_platt_nba(probas)
+        probas_shrink = nba.shrink_probabilites_vers_marche_nba(probas_cal, cotes_match, gp_moyen)
 
         candidats = nba._construire_candidats_pari_nba(
             {"home": home, "away": away}, probas_shrink, cotes_match, bankroll_sizing, gp_moyen,
@@ -772,10 +783,11 @@ def phase_rapport(conn: sqlite3.Connection, csv_path: str = RESULTS_CSV, label: 
 # ─────────────────────────────────────────────────────────────
 PARAM_NAMES = [
     "n_prior", "rating_half_life_jours", "blend_gp_plein",
-    "hca", "b2b_atk_pct", "b2b_def_pct", "sigma_team", "rho_scores",
+    "hca", "b2b_atk_pct", "b2b_def_pct", "sigma_team", "rho_scores", "ff_blend",
 ]
 # Sous-échantillon optionnel pour accélérer Nelder-Mead (0 = dataset complet).
 TUNE_SUBSAMPLE = int(os.environ.get("NBA_BT_TUNE_SUBSAMPLE", "0"))
+TUNE_OBJECTIF = os.environ.get("NBA_BT_TUNE_OBJECTIF", "mixte").strip().lower()
 
 
 def _construire_dataset_calibration(conn: sqlite3.Connection, saisons: list[int]) -> list[dict]:
@@ -828,13 +840,15 @@ _BOUNDS = {
     "hca": (-0.02, 0.06),                  # home court ~1.5-3 pts/114 rtg ≈ 0.013-0.026 typique
     "b2b_atk_pct": (0.0, 0.06),            # effet B2B documenté ~1-3 pts (~1-3% de 110)
     "b2b_def_pct": (0.0, 0.06),
-    "sigma_team": (8.0, 16.0),             # écart-type pts/équipe/match NBA ≈ 11-13 historique
+    "sigma_team": (8.0, 18.0),             # live : sd_diff ~16-18 ; sigma équipe peut monter
     "rho_scores": (-0.3, 0.6),             # corrélation scores dom/ext (effet pace partagé, modéré)
+    "ff_blend": (0.0, 1.0),
 }
 
 
 def _global_depuis_vecteur(x: list[float]) -> dict:
-    n_prior, half_life, blend_gp_plein, hca, b2b_atk, b2b_def, sigma_team, rho = x
+    n_prior, half_life, blend_gp_plein, hca, b2b_atk, b2b_def, sigma_team, rho = x[:8]
+    ff_blend = x[8] if len(x) > 8 else nba_params.get_ff_blend()
     return {
         "n_prior": round(_clip(n_prior, *_BOUNDS["n_prior"]), 3),
         "rating_half_life_jours": round(_clip(half_life, *_BOUNDS["rating_half_life_jours"]), 2),
@@ -844,6 +858,7 @@ def _global_depuis_vecteur(x: list[float]) -> dict:
         "b2b_def_pct": round(_clip(b2b_def, *_BOUNDS["b2b_def_pct"]), 5),
         "sigma_team": round(_clip(sigma_team, *_BOUNDS["sigma_team"]), 3),
         "rho_scores": round(_clip(rho, *_BOUNDS["rho_scores"]), 4),
+        "ff_blend": round(_clip(ff_blend, *_BOUNDS["ff_blend"]), 3),
     }
 
 
@@ -857,18 +872,43 @@ def _appliquer_candidat_params(x: list[float], *, persist: bool = False, source:
     return global_params
 
 
-def _brier_ml_pour_params(x: list[float], dataset: list[dict]) -> float:
+def _metrics_pour_params(x: list[float], dataset: list[dict]) -> dict:
     _appliquer_candidat_params(x, persist=False)
-    total, n = 0.0, 0
+    brier = mae_m = bias_t = mae_t = 0.0
+    n = 0
     for row in dataset:
         probas = nba.calculer_probabilites_match_nba(
             row["home"], row["away"], row["date"], season_year=row["season"],
         )
         p_dom = float(probas["moneyline"]["domicile"])
         outcome = 1.0 if row["gh"] > row["ga"] else 0.0
-        total += (p_dom - outcome) ** 2
+        mu_h, mu_a = float(probas["mu_home"]), float(probas["mu_away"])
+        marge = float(row["gh"]) - float(row["ga"])
+        total = float(row["gh"]) + float(row["ga"])
+        brier += (p_dom - outcome) ** 2
+        mae_m += abs(marge - (mu_h - mu_a))
+        mae_t += abs(total - (mu_h + mu_a))
+        bias_t += total - (mu_h + mu_a)
         n += 1
-    return total / n if n else 1.0
+    if not n:
+        return {"brier": 1.0, "mae_marge": 99.0, "mae_total": 99.0, "bias_total": 99.0, "score": 1.0}
+    brier /= n
+    mae_m /= n
+    mae_t /= n
+    bias_t /= n
+    if TUNE_OBJECTIF == "ml":
+        score = brier
+    else:
+        # Mixte : Brier ML + MAE marge/total + |biais total| (échelle ~Brier)
+        score = brier + 0.004 * mae_m + 0.002 * mae_t + 0.003 * abs(bias_t)
+    return {
+        "brier": brier, "mae_marge": mae_m, "mae_total": mae_t,
+        "bias_total": bias_t, "score": score, "n": n,
+    }
+
+
+def _brier_ml_pour_params(x: list[float], dataset: list[dict]) -> float:
+    return float(_metrics_pour_params(x, dataset)["score" if TUNE_OBJECTIF != "ml" else "brier"])
 
 
 def _estimer_sigma_rho_residus(dataset: list[dict]) -> tuple[float, float, int]:
@@ -911,32 +951,42 @@ def phase_tune(conn: sqlite3.Connection, saisons: list[int], maxiter: int) -> No
     print(
         f"  Dataset calibration : {len(dataset_full)} matchs (saisons {saisons})"
         + (f" → sous-échantillon {len(dataset)}" if len(dataset) < len(dataset_full) else "")
-        + " | objectif : Brier moneyline"
+        + f" | objectif : {TUNE_OBJECTIF}"
     )
 
-    # Étape 0 — defaults en mémoire (évite de partir d'un JSON WIP partiel)
+    # Étape 0 — partir du JSON actuel (ratings déjà tunés) plutôt que des defaults code
+    nba_params.reload_tuned_params()
     x_defaults = [
-        float(nba_params.N_PRIOR_DEFAULT),
-        float(nba_params.RATING_HALF_LIFE_JOURS_DEFAULT),
-        float(nba_params.BLEND_GP_PLEIN_DEFAULT),
-        float(nba_params.HCA_DEFAULT),
-        float(nba_params.B2B_ATK_PCT_DEFAULT),
-        float(nba_params.B2B_DEF_PCT_DEFAULT),
-        float(nba_params.SIGMA_TEAM_DEFAULT),
-        float(nba_params.RHO_SCORES_DEFAULT),
+        float(nba_params.get_n_prior()),
+        float(nba_params.get_rating_half_life_jours()),
+        float(nba_params.get_blend_gp_plein()),
+        float(nba_params.get_hca()),
+        float(nba_params.get_b2b_atk_pct()),
+        float(nba_params.get_b2b_def_pct()),
+        float(nba_params.get_sigma_team()),
+        float(nba_params.get_rho_scores()),
+        float(nba_params.get_ff_blend()),
     ]
     _appliquer_candidat_params(x_defaults, persist=False)
-    brier_defaut = _brier_ml_pour_params(x_defaults, dataset)
-    print(f"  Brier ML (defaults) : {brier_defaut:.4f}")
+    met_def = _metrics_pour_params(x_defaults, dataset)
+    brier_defaut = met_def["score"]
+    print(
+        f"  Objectif={TUNE_OBJECTIF} JSON/actuel : score={met_def['score']:.4f} "
+        f"Brier={met_def['brier']:.4f} MAE_m={met_def['mae_marge']:.2f} "
+        f"biais_tot={met_def['bias_total']:+.2f}"
+    )
 
-    # Étape 1 — sigma / rho analytiques sur résidus (defaults rating)
+    # Étape 1 — sigma / rho analytiques sur résidus (ratings actuels)
     print("  … estimation sigma_team / rho_scores sur résidus (1 passe)", flush=True)
     sigma_hat, rho_hat, n_res = _estimer_sigma_rho_residus(dataset)
     print(f"  σ̂={sigma_hat:.2f}  ρ̂={rho_hat:.3f}  (n={n_res})")
     x0 = list(x_defaults)
     x0[6], x0[7] = sigma_hat, rho_hat
-    brier_apres_sigma = _brier_ml_pour_params(x0, dataset)
-    print(f"  Brier ML (après σ/ρ) : {brier_apres_sigma:.4f}")
+    met_sig = _metrics_pour_params(x0, dataset)
+    print(
+        f"  Après σ/ρ : score={met_sig['score']:.4f} Brier={met_sig['brier']:.4f} "
+        f"MAE_m={met_sig['mae_marge']:.2f}"
+    )
 
     # Étape 2 — Nelder-Mead sur les 6 params de rating (+ σ/ρ affinés ensemble)
     n_evals = [0]
@@ -945,7 +995,7 @@ def phase_tune(conn: sqlite3.Connection, saisons: list[int], maxiter: int) -> No
         n_evals[0] += 1
         b = _brier_ml_pour_params(list(x), dataset)
         if n_evals[0] % 10 == 0:
-            print(f"     … évaluation {n_evals[0]} (maxiter {maxiter}) — Brier courant {b:.4f}", flush=True)
+            print(f"     … évaluation {n_evals[0]} (maxiter {maxiter}) — score courant {b:.4f}", flush=True)
         return b
 
     resultat = minimize(
@@ -953,20 +1003,46 @@ def phase_tune(conn: sqlite3.Connection, saisons: list[int], maxiter: int) -> No
         options={"maxiter": maxiter, "xatol": 1e-3, "fatol": 1e-5, "adaptive": True},
     )
     brier_final = float(resultat.fun)
-    print(f"\n  Brier ML (calibré)   : {brier_final:.4f} ({n_evals[0]} évaluations, convergé={resultat.success})")
+    print(f"\n  Score calibré   : {brier_final:.4f} ({n_evals[0]} évaluations, convergé={resultat.success})")
 
-    if brier_final >= brier_defaut - 1e-6:
-        print("  ⚠️ Aucune amélioration vs defaults — conservation des valeurs par défaut (pas d'écriture).")
-        # Restaure defaults en mémoire ; ne wipe PAS un JSON déjà utile.
-        _appliquer_candidat_params(x_defaults, persist=False)
+    # Compare aussi au JSON actuel (pas seulement aux defaults code) pour ne pas régresser.
+    nba_params.reload_tuned_params()
+    x_actuel = [
+        float(nba_params.get_n_prior()),
+        float(nba_params.get_rating_half_life_jours()),
+        float(nba_params.get_blend_gp_plein()),
+        float(nba_params.get_hca()),
+        float(nba_params.get_b2b_atk_pct()),
+        float(nba_params.get_b2b_def_pct()),
+        float(nba_params.get_sigma_team()),
+        float(nba_params.get_rho_scores()),
+        float(nba_params.get_ff_blend()),
+    ]
+    score_actuel = _brier_ml_pour_params(x_actuel, dataset)
+    print(f"  Score JSON actuel    : {score_actuel:.4f}")
+
+    if brier_final >= min(brier_defaut, score_actuel) - 1e-6:
+        x_fb = list(x_actuel)
+        x_fb[6], x_fb[7] = sigma_hat, rho_hat
+        score_fb = _brier_ml_pour_params(x_fb, dataset)
+        if score_fb < score_actuel - 1e-6:
+            print(f"  ↪ NM sans gain — on fige seulement σ/ρ résidus (score {score_fb:.4f}).")
+            global_fb = _appliquer_candidat_params(x_fb, persist=True, source="backtest_tune_sigma")
+            print("  Paramètres σ/ρ :", {k: global_fb[k] for k in ("sigma_team", "rho_scores")})
+            phase_calib_platt(conn, saisons)
+            return
+        print("  ⚠️ Aucune amélioration vs JSON actuel — conservation (pas d'écriture ratings).")
+        _appliquer_candidat_params(x_actuel, persist=False)
         nba_params.reload_tuned_params()
+        phase_calib_platt(conn, saisons)
         return
 
     # Re-score sur le dataset COMPLET pour le méta (honnêteté hors sous-échantillon)
     global_final = _appliquer_candidat_params(list(resultat.x), persist=False)
-    brier_full = _brier_ml_pour_params(list(resultat.x), dataset_full) if len(dataset) < len(dataset_full) else brier_final
+    met_full = _metrics_pour_params(list(resultat.x), dataset_full)
+    brier_full = met_full["score"]
     brier_defaut_full = (
-        _brier_ml_pour_params(x_defaults, dataset_full) if len(dataset) < len(dataset_full) else brier_defaut
+        _metrics_pour_params(x_defaults, dataset_full)["score"] if len(dataset) < len(dataset_full) else brier_defaut
     )
 
     nba_params.save_tuned_params(
@@ -985,8 +1061,13 @@ def phase_tune(conn: sqlite3.Connection, saisons: list[int], maxiter: int) -> No
             "saisons": saisons,
             "n_matchs_tune": len(dataset),
             "n_matchs_full": len(dataset_full),
-            "brier_ml_defaults": round(brier_defaut_full, 6),
-            "brier_ml_tuned": round(brier_full, 6),
+            "objectif": TUNE_OBJECTIF,
+            "score_defaults": round(brier_defaut_full, 6),
+            "score_tuned": round(brier_full, 6),
+            "brier_ml_tuned": round(met_full["brier"], 6),
+            "mae_marge_tuned": round(met_full["mae_marge"], 3),
+            "mae_total_tuned": round(met_full["mae_total"], 3),
+            "bias_total_tuned": round(met_full["bias_total"], 3),
             "tune_maxiter": maxiter,
             "nelder_mead_success": bool(resultat.success),
         })
@@ -999,7 +1080,8 @@ def phase_tune(conn: sqlite3.Connection, saisons: list[int], maxiter: int) -> No
     print("\n  Paramètres calibrés :")
     for k, v in global_final.items():
         print(f"    {k}={v}")
-    print(f"\n✅ nba_params_tuned.json figé (Brier {brier_defaut_full:.4f} → {brier_full:.4f}).")
+    print(f"\n✅ nba_params_tuned.json figé (score {brier_defaut_full:.4f} → {brier_full:.4f}).")
+    phase_calib_platt(conn, saisons)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1038,7 +1120,197 @@ def phase_holdout_validation(
     print("✅ Validation hold-out terminée.")
     print(f"   → comparer {TRAIN_RESULTS_CSV} (in-sample) vs {HOLDOUT_RESULTS_CSV} (out-of-sample)")
     print("   ⚠️ nba_params_tuned.json reflète désormais la calibration TRAIN SEULE (pas la saison complète).")
+    evaluer_criteres_shadow(conn, holdout_saisons)
     print("=" * 60)
+
+
+def _fit_platt_ab(ps: list[float], ys: list[float]) -> tuple[float, float]:
+    from scipy.optimize import minimize
+
+    def nll(ab):
+        a, b = float(ab[0]), float(ab[1])
+        s = 0.0
+        for p, y in zip(ps, ys):
+            q = nba._sigmoid_nba(a + b * nba._logit_nba(p))
+            q = min(max(q, 1e-6), 1.0 - 1e-6)
+            s -= y * math.log(q) + (1.0 - y) * math.log(1.0 - q)
+        return s / max(len(ps), 1)
+
+    res = minimize(nll, x0=[0.0, 1.0], method="Nelder-Mead")
+    return float(res.x[0]), float(res.x[1])
+
+
+def phase_calib_platt(conn: sqlite3.Connection, saisons: list[int]) -> None:
+    """Fit Platt par marché sur TOUS les matchs (non sélectionnés) — holdout-safe si saisons=train."""
+    print("\n" + "=" * 60)
+    print("📐  CALIBRATION PLATT (matchs non sélectionnés)")
+    print("=" * 60)
+    odds_prise = _charger_odds_json(conn, "nba_odds_prise")
+    buckets = {"ML": ([], []), "SPREAD": ([], []), "TOTAL": ([], [])}
+    for season in saisons:
+        games = conn.execute(
+            "SELECT game_id, date_utc, home, away, gh, ga FROM nba_games WHERE season=? ORDER BY date_utc",
+            (season,),
+        ).fetchall()
+        for game_id, date_utc, home, away, gh, ga in games:
+            cotes = odds_prise.get(game_id) or {}
+            lignes_spread = list((cotes.get("spreads") or {}).keys())
+            lignes_total = list((cotes.get("totals") or {}).keys())
+            probas = nba.calculer_probabilites_match_nba(
+                home, away, date_utc, season_year=season,
+                lignes_spread=lignes_spread, lignes_total=lignes_total,
+            )
+            p_ml = float(probas["moneyline"]["domicile"])
+            buckets["ML"][0].append(p_ml)
+            buckets["ML"][1].append(1.0 if gh > ga else 0.0)
+            ligne_sp = nba._ligne_principale_spread_nba(cotes)
+            if ligne_sp is not None:
+                pr = (probas.get("spread") or {}).get(ligne_sp)
+                if pr is None:
+                    for k, v in (probas.get("spread") or {}).items():
+                        try:
+                            if abs(float(k) - float(ligne_sp)) < 0.05:
+                                pr = v
+                                break
+                        except (TypeError, ValueError):
+                            continue
+                if pr and abs((gh - ga) + float(ligne_sp)) > 1e-9:
+                    cover = 1.0 if (gh - ga) > -float(ligne_sp) else 0.0
+                    buckets["SPREAD"][0].append(float(pr["domicile"]))
+                    buckets["SPREAD"][1].append(cover)
+            ligne_tot = nba._ligne_principale_total_nba(cotes)
+            if ligne_tot is not None:
+                pr = (probas.get("total") or {}).get(ligne_tot)
+                if pr is None:
+                    for k, v in (probas.get("total") or {}).items():
+                        try:
+                            if abs(float(k) - float(ligne_tot)) < 0.05:
+                                pr = v
+                                break
+                        except (TypeError, ValueError):
+                            continue
+                if pr and abs((gh + ga) - float(ligne_tot)) > 1e-9:
+                    buckets["TOTAL"][0].append(float(pr["over"]))
+                    buckets["TOTAL"][1].append(1.0 if (gh + ga) > float(ligne_tot) else 0.0)
+
+    payload = {"_meta": {"saisons": saisons, "generated_at": datetime.now(timezone.utc).isoformat()}}
+    for marche, (ps, ys) in buckets.items():
+        if len(ps) < 80:
+            print(f"  {marche}: n={len(ps)} trop petit — identité")
+            continue
+        a, b = _fit_platt_ab(ps, ys)
+        if b < 0.25 or b > 2.5:
+            print(f"  {marche}: a={a:.3f} b={b:.3f} n={len(ps)} hors bornes — identité")
+            continue
+        payload[marche] = {"a": round(a, 5), "b": round(b, 5), "n": len(ps)}
+        print(f"  {marche}: a={a:.3f} b={b:.3f} n={len(ps)}")
+    path = nba.NBA_CALIB_PLATT_FILE
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    nba._platt_cache_nba = None
+    print(f"✅ {path} écrit.")
+
+
+def evaluer_criteres_shadow(conn: sqlite3.Connection | None = None, saisons: list[int] | None = None) -> dict:
+    """Suivi paper SPREAD+TOTAL. Le moneyline reste abandonné (redondant avec l'AH)."""
+    print("\n📏 Critères paper SPREAD+TOTAL (moneyline abandonné)")
+    out = {}
+    # Holdout / backtest ranking
+    if conn is not None and saisons:
+        dataset = _construire_dataset_calibration(conn, saisons)
+        if dataset:
+            xs, ys, abs_m, bias_t = [], [], [], []
+            brier_m = brier_c = 0.0
+            n_c = 0
+            odds_close = _charger_odds_json(conn, "nba_odds_cloture")
+            for row in dataset:
+                probas = nba.calculer_probabilites_match_nba(
+                    row["home"], row["away"], row["date"], season_year=row["season"],
+                )
+                mu_m = float(probas["mu_home"]) - float(probas["mu_away"])
+                real_m = float(row["gh"]) - float(row["ga"])
+                xs.append(mu_m)
+                ys.append(real_m)
+                abs_m.append(abs(real_m - mu_m))
+                bias_t.append((float(row["gh"]) + float(row["ga"])) - (float(probas["mu_home"]) + float(probas["mu_away"])))
+                p = float(probas["moneyline"]["domicile"])
+                y = 1.0 if row["gh"] > row["ga"] else 0.0
+                brier_m += (p - y) ** 2
+            n = len(xs)
+            mx, my = sum(xs) / n, sum(ys) / n
+            num = sum((xs[i] - mx) * (ys[i] - my) for i in range(n))
+            den = (sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys)) ** 0.5
+            corr = num / den if den > 1e-9 else 0.0
+            mae = sum(abs_m) / n
+            biais = sum(bias_t) / n
+            brier_m /= n
+            out.update({"corr_marge": corr, "mae_marge": mae, "bias_total": biais, "brier_ml": brier_m, "n": n})
+            print(
+                f"  Holdout n={n} corr(mu_marge, marge)={corr:.3f}  MAE marge={mae:.2f}  "
+                f"biais total={biais:+.2f}  Brier vainqueur={brier_m:.4f} (diagnostic, pas un marché joué)"
+            )
+
+    # Live paper SPREAD+TOTAL
+    journal = Path("journal_trading_nba.csv")
+    if not journal.is_file():
+        alt = Path.home() / "data" / "journal_trading_nba.csv"
+        journal = alt if alt.is_file() else journal
+    n_st, clv_sum, n_clv = 0, 0.0, 0
+    if journal.is_file():
+        with open(journal, encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                pari = str(row.get("Pari") or "")
+                marche = nba._marche_depuis_type_pari_nba(pari)
+                if marche not in ("SPREAD", "TOTAL"):
+                    continue
+                if row.get("Statut") not in ("GAGNÉ", "PERDU", "PUSH"):
+                    continue
+                n_st += 1
+                if str(row.get("CLV_OK") or "").upper() == "OUI":
+                    try:
+                        clv_sum += float(row["Cote_Prise"]) / float(row["Cote_CLV"]) - 1.0
+                        n_clv += 1
+                    except (TypeError, ValueError, ZeroDivisionError, KeyError):
+                        pass
+    clv_moy = (clv_sum / n_clv) if n_clv else None
+    out["n_spread_total"] = n_st
+    out["clv_moyen"] = clv_moy
+    # CLV holdout backtest (signaux simulés) — complète le journal live encore pré-refonte
+    clv_bt = None
+    n_bt = 0
+    if conn is not None:
+        try:
+            rows_s = conn.execute(
+                "SELECT marche, clv FROM nba_signaux WHERE marche IN ('SPREAD','TOTAL')"
+            ).fetchall()
+            clvs = [c for _, c in rows_s if c is not None]
+            n_bt = len(rows_s)
+            if clvs:
+                clv_bt = sum(clvs) / len(clvs)
+                print(f"  Backtest SPREAD+TOTAL n={n_bt} CLV moyen={clv_bt:+.2%}")
+        except sqlite3.Error:
+            pass
+    out["n_bt"] = n_bt
+    out["clv_bt"] = clv_bt
+    checks = {
+        "corr>=0.25": (out.get("corr_marge") or -1) >= 0.25,
+        "mae_marge<12": (out.get("mae_marge") or 99) < 12,
+        "|biais_total|<2": abs(out.get("bias_total") or 99) < 2,
+        "live_n_st>=200": n_st >= 200,
+        "live_clv>=0": (clv_moy is not None and clv_moy >= 0),
+        "holdout_clv>=0": (clv_bt is not None and clv_bt >= 0),
+    }
+    for k, ok in checks.items():
+        print(f"  {'OK' if ok else 'NON'}  {k}")
+    print("  Brier modèle ≤ Brier close + 0.005 : à lire sur dashboard (live) — backtest n'a pas le shrink close Brier ici.")
+    ranking_ok = checks["corr>=0.25"] and checks["mae_marge<12"] and checks["|biais_total|<2"]
+    if ranking_ok and checks["holdout_clv>=0"] and checks["live_n_st>=200"] and checks["live_clv>=0"]:
+        print("  → critères paper SPREAD+TOTAL atteints. Moneyline reste abandonné.")
+    else:
+        print("  → rester en paper : handicap asiatique + over/under seulement.")
+        if ranking_ok:
+            print("  → ranking holdout OK ; attendre 200+ paris paper SPREAD+TOTAL et CLV live ≥ 0.")
+    return out
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1087,7 +1359,10 @@ async def main_async(args: argparse.Namespace) -> None:
             conn.close()
         return
 
-    run_phases = args.collect or args.simulate or args.report or args.tune or args.fill_close
+    run_phases = (
+        args.collect or args.simulate or args.report or args.tune
+        or args.fill_close or args.calib or args.shadow_check
+    )
     all_phases = not run_phases and not args.reset and not args.reset_full
     if not run_phases and not all_phases:
         return
@@ -1101,10 +1376,14 @@ async def main_async(args: argparse.Namespace) -> None:
             await phase_collecte(conn, saisons, odds_only=args.odds_only)
         if args.tune:
             phase_tune(conn, saisons, maxiter=args.tune_maxiter)
+        if args.calib:
+            phase_calib_platt(conn, saisons)
         if args.simulate or all_phases:
             phase_simulation(conn, saisons)
         if args.report or all_phases:
             phase_rapport(conn)
+        if args.shadow_check:
+            evaluer_criteres_shadow(conn, saisons)
     finally:
         conn.close()
 
@@ -1114,8 +1393,10 @@ def main() -> None:
     parser.add_argument("--collect", action="store_true", help="Phase 1 : matchs + cotes historiques")
     parser.add_argument("--simulate", action="store_true", help="Phase 2 : simulation")
     parser.add_argument("--report", action="store_true", help="Phase 3 : rapport + CSV")
-    parser.add_argument("--tune", action="store_true", help="Phase 4 : calibration hyperparamètres (Brier ML)")
+    parser.add_argument("--tune", action="store_true", help="Phase 4 : calibration hyperparamètres (objectif mixte Brier/MAE)")
     parser.add_argument("--tune-maxiter", type=int, default=150, help="Nelder-Mead maxiter (défaut 150)")
+    parser.add_argument("--calib", action="store_true", help="Fit Platt par marché sur matchs non sélectionnés")
+    parser.add_argument("--shadow-check", action="store_true", help="Affiche les critères paper SPREAD+TOTAL (ML abandonné)")
     parser.add_argument(
         "--holdout-saisons", type=str, default=None,
         help="Phase 5 : validation train/test — avec --tune, calibre sur --saisons (train) "

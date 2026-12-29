@@ -14,7 +14,8 @@
   "travel_solo_def_pct": 0.02,
   "gsax_lam_mult": 1.0,
   "pl_scale": 1.0,
-  "ou_mu_scale": 1.25,
+  "ou_mu_scale": 1.0,
+  "lambda_base": "all_situations",
   "nb_matchs": 4198,
   "pl_scale_calib_n": 4198,
   "pl_scale_calib_saisons": [
@@ -48,5 +49,5 @@
   ],
   "ou_mu_scale_brier_default": 0.284983,
   "ou_mu_scale_brier_opt": 0.251983,
-  "ou_mu_scale_note": "Grille elargie 0.90-1.50: opt PIT=1.26 (Brier 0.252) mais BT frozen 1.26 OU CLV/ROI/Brier legerement pires que 1.25; operationnel=1.25"
+  "ou_mu_scale_note": "2026-12-21: lambdas all-situations → scale operationnel 1.0 (l'ancien 1.25 compensait 5v5+PP)"
 }

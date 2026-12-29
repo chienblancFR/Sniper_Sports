@@ -4,6 +4,7 @@ from datetime import datetime
 from io import BytesIO
 
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 
@@ -33,7 +34,14 @@ st.set_page_config(page_title="NBA Quant Dashboard", page_icon="🏀", layout="w
 
 verifier_authentification()
 
+try:
+    from config_env import load_project_env
+    load_project_env("nba")
+except Exception:
+    pass
+
 st.title("🏀 Centre de Commandement : Sniper NBA")
+st.caption("Analyse : Over/Under et handicap asiatique. Moneyline abandonné (redondant avec l'AH).")
 
 URL_JOURNAL = "https://chienblanc.pythonanywhere.com/data/journal_trading_nba.csv"
 JOURNAL_NOM = "journal_trading_nba.csv"
@@ -169,13 +177,177 @@ def _charger_json_meta(nom: str) -> dict | None:
     return None
 
 
+URL_PROJECTIONS = "https://chienblanc.pythonanywhere.com/data/projections_nba.json"
+PROJECTIONS_NOM = "projections_nba.json"
+
+
+def _charger_projections() -> dict:
+    candidats = []
+    if os.environ.get("NBA_PROJECTIONS_JSON"):
+        candidats.append(os.environ["NBA_PROJECTIONS_JSON"])
+    if os.path.isdir(PA_DATA_DIR):
+        candidats.append(os.path.join(PA_DATA_DIR, PROJECTIONS_NOM))
+    candidats.append(os.path.join(os.path.expanduser("~"), PROJECTIONS_NOM))
+    candidats.append(os.path.join(_SCRIPT_DIR, "data", "nba", PROJECTIONS_NOM))
+    candidats.append(os.path.join(_SCRIPT_DIR, PROJECTIONS_NOM))
+    best, best_mtime = None, -1.0
+    for path in candidats:
+        if path and os.path.isfile(path):
+            try:
+                mtime = os.path.getmtime(path)
+                if mtime >= best_mtime:
+                    with open(path, encoding="utf-8") as f:
+                        best = json.load(f)
+                    best_mtime = mtime
+            except (OSError, json.JSONDecodeError):
+                continue
+    if best:
+        return best
+    try:
+        r = requests.get(URL_PROJECTIONS, timeout=20)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return {}
+
+
+def _hist_figure(bins, titre, xlab, zone, moyenne):
+    xs = [b["mid"] for b in bins]
+    ys = [b["pct"] for b in bins]
+    couleurs = [
+        "#4C78A8" if zone[0] <= b["mid"] <= zone[1] else "#9ECAE9"
+        for b in bins
+    ]
+    fig = go.Figure(go.Bar(x=xs, y=ys, marker_color=couleurs, name=titre))
+    fig.add_vline(x=moyenne, line_dash="dash", line_color="#F58518")
+    fig.update_layout(
+        title=titre,
+        xaxis_title=xlab,
+        yaxis_title="Part des scénarios (%)",
+        bargap=0.05,
+        height=320,
+        margin=dict(l=40, r=20, t=50, b=40),
+        showlegend=False,
+    )
+    return fig
+
+
+def afficher_fiche_nba(fiche: dict) -> None:
+    away, home = fiche.get("away", "?"), fiche.get("home", "?")
+    st.markdown(f"### {away} @ {home}")
+    if fiche.get("attente_lineups"):
+        st.caption("Effectifs pas encore confirmés des deux côtés — projection modèle, pas un feu vert pari.")
+    elif fiche.get("lineups_confirmes"):
+        st.caption("Lineups confirmés.")
+    if fiche.get("absences"):
+        st.caption(f"Absences : {fiche['absences']}")
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(f"{away} projeté", f"{fiche['score_away']}")
+    c2.metric(f"{home} projeté", f"{fiche['score_home']}")
+    c3.metric("Écart ext − dom", f"{fiche['marge_ext']:+.1f} pts")
+    c4.metric("Total projeté", f"{fiche['total']:.1f} pts")
+
+    p1, p2, p3 = st.columns(3)
+    p1.metric(
+        f"Lecture écart {away}",
+        f"{100 * fiche['p_away']:.1f} %",
+        help="Probabilité modèle déduite de la marge. Le moneyline n'est pas joué.",
+    )
+    p2.metric(f"Lecture écart {home}", f"{100 * fiche['p_home']:.1f} %")
+    p3.metric("Écart ≤ 5 pts", f"{100 * fiche['p_ecart_5']:.1f} %")
+
+    m1, m2, m3, m4 = st.columns(4)
+    if fiche.get("ligne_spread") is not None:
+        m1.metric(
+            f"AH {home} {fiche['ligne_spread']:+g}",
+            f"{100 * (fiche.get('p_cover_home') or 0):.1f} %",
+        )
+        m2.metric(
+            f"AH {away} {-float(fiche['ligne_spread']):+g}",
+            f"{100 * (fiche.get('p_cover_away') or 0):.1f} %",
+        )
+    if fiche.get("ligne_total") is not None:
+        m3.metric(f"Over {fiche['ligne_total']:g}", f"{100 * (fiche.get('p_over') or 0):.1f} %")
+        m4.metric(f"Under {fiche['ligne_total']:g}", f"{100 * (fiche.get('p_under') or 0):.1f} %")
+
+    zm, zt = fiche["zone_marge"], fiche["zone_total"]
+    mm, mt = fiche["mode_marge"], fiche["mode_total"]
+    g1, g2 = st.columns(2)
+    with g1:
+        st.plotly_chart(
+            _hist_figure(
+                fiche["hist_marge"],
+                f"Écart projeté {away} − {home}",
+                "Écart (pts)",
+                zm,
+                fiche["marge_ext"],
+            ),
+            use_container_width=True,
+        )
+        st.caption(
+            f"Zone centrale {zm[0]:+.0f} à {zm[1]:+.0f} ({100 * zm[2]:.1f} %) · "
+            f"plage la plus fréquente {mm[0]:+.0f} à {mm[1]:+.0f} ({100 * mm[2]:.1f} %) · "
+            f"écart-type {fiche['sd_marge']:.1f} pts"
+        )
+    with g2:
+        st.plotly_chart(
+            _hist_figure(
+                fiche["hist_total"],
+                "Total projeté",
+                "Total (pts)",
+                zt,
+                fiche["total"],
+            ),
+            use_container_width=True,
+        )
+        st.caption(
+            f"Zone centrale {zt[0]:.0f} à {zt[1]:.0f} ({100 * zt[2]:.1f} %) · "
+            f"plage la plus fréquente {mt[0]:.0f} à {mt[1]:.0f} ({100 * mt[2]:.1f} %) · "
+            f"écart-type {fiche['sd_total']:.1f} pts"
+        )
+    if fiche.get("sim_n"):
+        se = fiche.get("sim_se")
+        se_txt = f" · erreur type victoire {100 * float(se):.2f} pt" if se is not None else ""
+        ot = fiche.get("p_prolongation")
+        ot_txt = f" · prolongation {100 * float(ot):.1f} %" if ot is not None else ""
+        st.caption(
+            f"{int(fiche['sim_n']):,} simulations de scores entiers{se_txt}{ot_txt}. "
+            "Cotes justes de lecture : "
+            f"{away} {fiche.get('cote_away') or '—'} · {home} {fiche.get('cote_home') or '—'}."
+        )
+    else:
+        st.caption(
+            "Distribution issue de la loi normale du modèle. "
+            "Cotes justes de lecture : "
+            f"{away} {fiche.get('cote_away') or '—'} · {home} {fiche.get('cote_home') or '—'}."
+        )
+
+
+def afficher_fiches_nba() -> None:
+    payload = _charger_projections()
+    fiches = payload.get("fiches") or []
+    st.header("Fiches match — handicap et total")
+    if not fiches:
+        st.info(
+            "Aucune fiche publiée pour l'instant. Le sniper écrit `projections_nba.json` "
+            "à la fin de chaque cycle, y compris quand les lineups ne sont pas confirmés."
+        )
+        return
+    st.caption(f"{len(fiches)} match(s) · généré {payload.get('generated_at', '—')}")
+    labels = [f"{f.get('away', '?')} @ {f.get('home', '?')}" for f in fiches]
+    choix = st.selectbox("Match", labels, key="nba_fiche_match")
+    afficher_fiche_nba(fiches[labels.index(choix)])
+
+
 def extraire_type_pari(pari_str):
     pari_upper = str(pari_str).upper()
     if "OVER" in pari_upper or "UNDER" in pari_upper:
         return "Total (O/U)"
     if pari_upper.startswith("VICTOIRE"):
         return "Moneyline"
-    return "Spread (Handicap)"
+    return "Handicap asiatique"
 
 
 def enrichir_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -295,7 +467,6 @@ if statut_chargement == "missing":
         "Sur PythonAnywhere le static `/data/` sert souvent `~/` : le sniper doit "
         "miroiter vers `/home/chienblanc/journal_trading_nba.csv` (reload Always-on)."
     )
-    st.stop()
 
 afficher_alertes_chargement(
     statut_chargement, df,
@@ -317,11 +488,36 @@ with st.sidebar.expander("🔍 Diagnostic données", expanded=(n_attente_raw == 
 
 st.sidebar.markdown("---")
 st.sidebar.header("🎯 Filtres Live")
+inclure_ml_archive = st.sidebar.checkbox(
+    "Archive Moneyline",
+    value=False,
+    help="Le moneyline est abandonné. Coche uniquement pour revoir l'historique.",
+    key="nba_archive_ml",
+)
+if "Type_Marche" in df.columns and not inclure_ml_archive:
+    n_ml = int((df["Type_Marche"] == "Moneyline").sum())
+    df = df[df["Type_Marche"] != "Moneyline"].copy()
+    if n_ml:
+        st.sidebar.caption(f"{n_ml} pari(s) Moneyline masqué(s) — hors analyse.")
+vue = st.sidebar.radio(
+    "Vue",
+    ["🖼️ Fiche match", "📊 Dashboard", "🧪 Analyse stratégie"],
+    key="nba_vue",
+    horizontal=True,
+)
+if vue == "🖼️ Fiche match":
+    afficher_fiches_nba()
+    st.stop()
 
-vue = st.sidebar.radio("Vue", ["📊 Dashboard", "🧪 Analyse stratégie"], key="nba_vue", horizontal=True)
+if df.empty and statut_chargement == "ok":
+    st.info("Aucun pari Over/Under ou handicap asiatique dans cette vue. Coche « Archive Moneyline » pour l'historique.")
+    st.stop()
+if statut_chargement == "missing":
+    st.stop()
+
 if vue == "🧪 Analyse stratégie":
     from analyse_strategie import afficher_onglet_strategie
-    st.header("🧪 Analyse stratégie — CLV, résultats réels, variance")
+    st.header("🧪 Analyse stratégie — Over/Under et handicap asiatique")
     afficher_onglet_strategie(filtre_temporel_sidebar(df, key_prefix="nba_strat"), "nba", unite="€")
     st.stop()
 
@@ -489,32 +685,56 @@ with col_droite:
 st.markdown("---")
 st.subheader("🎯 Calibration du modèle (Brier)")
 st.caption(
-    "Diagnostic post-match : probabilité fair du bot (1 / Vraie_Cote_Bot) vs résultats réels. "
-    "N'influence pas les paris live."
+    "Diagnostic post-match : probabilité fair du bot (1 / Vraie_Cote_Bot) vs résultats réels, "
+    "et Brier de la close Pinnacle (1 / Cote_CLV) quand CLV_OK. N'influence pas les paris live."
 )
 
 df_cal = preparer_calibration_journal(df_termines)
-if "Type_Marche" in df_termines.columns and "Type_Marche" not in df_cal.columns:
+merge_cols = ["Date", "Pari"]
+extra = [c for c in ("Type_Marche", "Contexte_B2B", "Cote_CLV", "CLV_OK") if c in df_termines.columns]
+if extra:
     df_cal = df_cal.merge(
-        df_termines[["Date", "Pari", "Type_Marche", "Contexte_B2B"]],
-        on=["Date", "Pari"],
+        df_termines[merge_cols + extra],
+        on=merge_cols,
         how="left",
         suffixes=("", "_dup"),
     )
 
 if len(df_cal) >= NBA_CALIB_MIN:
     brier = calculer_brier_score(df_cal)
-    b1, b2, b3, b4 = st.columns(4)
-    b1.metric("Brier score", f"{brier:.4f}", help="0 = parfait · ~0.25 = aléatoire sur 50/50")
-    b2.metric("Paris analysés", len(df_cal))
-    b3.metric(
+    brier_close = None
+    n_close = 0
+    if "Cote_CLV" in df_cal.columns:
+        cote_c = pd.to_numeric(df_cal["Cote_CLV"], errors="coerce")
+        ok = cote_c > 1.0
+        if "CLV_OK" in df_cal.columns:
+            ok = ok & df_cal["CLV_OK"].astype(str).str.strip().str.upper().eq("OUI")
+        if int(ok.sum()) >= NBA_CALIB_MIN:
+            p_close = 1.0 / cote_c[ok]
+            y = df_cal.loc[ok, "outcome"]
+            brier_close = float(((p_close - y) ** 2).mean())
+            n_close = int(ok.sum())
+    b1, b2, b3, b4, b5 = st.columns(5)
+    b1.metric("Brier modèle", f"{brier:.4f}", help="0 = parfait · ~0.25 = aléatoire sur 50/50")
+    b2.metric(
+        "Brier close",
+        f"{brier_close:.4f}" if brier_close is not None else "—",
+        help="Brier de 1/Cote_CLV sur les closes capturées — le modèle doit s'en rapprocher.",
+    )
+    b3.metric("Paris analysés", len(df_cal), delta=f"{n_close} closes" if n_close else None)
+    b4.metric(
         "Prob. moyenne modèle",
         f"{df_cal['p_model'].mean() * 100:.1f} %",
     )
-    b4.metric(
+    b5.metric(
         "Win rate réel",
         f"{df_cal['outcome'].mean() * 100:.1f} %",
     )
+    if brier_close is not None:
+        st.caption(
+            f"Écart Brier modèle − close : {brier - brier_close:+.4f} "
+            "(cible shadow : modèle ≤ close + 0.005)."
+        )
 
     col_cal_prob, col_cal_edge = st.columns(2)
 
@@ -661,3 +881,10 @@ if not df_termines.empty:
     )
 else:
     st.write("Aucun pari terminé pour le moment.")
+
+from skips_journal import afficher_section_skips
+afficher_section_skips(
+    "journal_skips_nba.csv",
+    url="https://chienblanc.pythonanywhere.com/data/journal_skips_nba.csv",
+    titre="NBA — opportunités écartées",
+)
