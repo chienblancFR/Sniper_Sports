@@ -182,6 +182,17 @@ def charger_snapshots(url: str | None, chemins: list[str]) -> pd.DataFrame:
     return df
 
 
+def libelle_match_explorateur(ko, dom, ext, n) -> str:
+    """Libellé du menu Match : coup d'envoi avec année, ou repli si la date manque."""
+    prefix = "date inconnue"
+    if ko is not None and not pd.isna(ko):
+        try:
+            prefix = pd.Timestamp(ko).strftime("%d/%m/%Y %H:%M")
+        except (ValueError, TypeError, OverflowError):
+            prefix = "date inconnue"
+    return f"{prefix} · {dom} - {ext} ({int(n)} pts)"
+
+
 def resume_mouvements(snap: pd.DataFrame) -> pd.DataFrame:
     """Par ligue × marché : nb matchs, changements/match, % lignes bougées, dérive moyenne ouverture→dernier."""
     if snap.empty:
@@ -291,7 +302,10 @@ def afficher_section_clv(df_live: pd.DataFrame, url_snapshots: str | None = None
             .reset_index().sort_values("ko"))
     if evts.empty:
         return
-    labels = {r.Event_ID: f"{r.ko:%d/%m %H:%M} · {r.dom} - {r.ext} ({r.n} pts)" for r in evts.itertuples()}
+    labels = {
+        r.Event_ID: libelle_match_explorateur(r.ko, r.dom, r.ext, r.n)
+        for r in evts.itertuples()
+    }
     eid = st.selectbox("Match", list(labels), format_func=labels.get, key="mv_evt")
     mk = st.radio("Marché", ["spreads", "totals"], horizontal=True, key="mv_mk")
     s_e = s_l[(s_l["Event_ID"] == eid) & (s_l["Marche"] == mk)].sort_values("Ts")

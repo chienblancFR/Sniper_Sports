@@ -113,7 +113,7 @@ async def init_db():
                            timestamp_probable TEXT,
                            timestamp_officiel TEXT,
                            PRIMARY KEY (fixture_id, team_id))''')
-    # Historique Pinnacle (1 ligne par changement de cote/ligne) — analyse mouvements + steam
+    # Historique Pinnacle (1 ligne par changement de cote/ligne/limite) — analyse mouvements + steam
     await db_conn.execute('''CREATE TABLE IF NOT EXISTS odds_events
                           (event_id TEXT PRIMARY KEY, sport_key TEXT, ligue_id INTEGER,
                            ligue TEXT, home TEXT, away TEXT, kickoff TEXT,
@@ -121,10 +121,14 @@ async def init_db():
     await db_conn.execute('''CREATE TABLE IF NOT EXISTS odds_snapshots
                           (event_id TEXT, ligue_id INTEGER, market TEXT, selection TEXT,
                            line REAL, price REAL, ts TEXT, heures_avant_ko REAL,
-                           is_opening INTEGER DEFAULT 0)''')
+                           is_opening INTEGER DEFAULT 0, bet_limit REAL DEFAULT NULL)''')
     await db_conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_snap_evt ON odds_snapshots (event_id, market, selection, ts)"
     )
+    try:
+        await db_conn.execute("ALTER TABLE odds_snapshots ADD COLUMN bet_limit REAL DEFAULT NULL")
+    except Exception:
+        pass  # Colonne déjà présente
     # Suivi enrichi des paris (timing, ouverture, clôture no-vig, version modèle)
     for migration in [
         "ALTER TABLE paris_log ADD COLUMN event_id TEXT DEFAULT NULL",
@@ -207,6 +211,8 @@ FOOT_FIXTURES_TTL_MIN = float(os.environ.get("FOOT_FIXTURES_TTL_MIN", "30"))
 FOOT_SNAPSHOTS_ACTIF = _env_bool("FOOT_SNAPSHOTS_ACTIF", True)
 # Tracker CLV : re-fetch event odds seulement dans les N dernières heures avant KO
 FOOT_CLV_TRACK_HEURES = float(os.environ.get("FOOT_CLV_TRACK_HEURES", "3"))
+# Report : annuler un pari PENDING si le coup d'envoi bouge de plus de N heures
+FOOT_REPORT_ECART_H = float(os.environ.get("FOOT_REPORT_ECART_H", "12"))
 
 # Calibration P(couverture) AH — foot_calibration_ah.json (--fit-calibration platt)
 FOOT_CALIB_AH = _env_bool("FOOT_CALIB_AH", False)
@@ -1966,7 +1972,7 @@ async def exporter_snapshots_csv(force: bool = False) -> int:
                       e.home AS Equipe_Dom, e.away AS Equipe_Ext, e.kickoff AS Kickoff,
                       s.market AS Marche, s.selection AS Selection, s.line AS Ligne,
                       s.price AS Cote, s.ts AS Ts, s.heures_avant_ko AS Heures_Avant_KO,
-                      s.is_opening AS Ouverture
+                      s.is_opening AS Ouverture, s.bet_limit AS Limite_Pinnacle
                FROM odds_snapshots s JOIN odds_events e ON e.event_id = s.event_id
                WHERE e.kickoff >= ?
                ORDER BY s.event_id, s.market, s.selection, s.line, s.ts""",
@@ -2382,26 +2388,61 @@ async def _regler_skips_foot(session):
     regler_skips(FICHIER_SKIPS_FOOT, _settle)
 
 
+def pari_invalide_si_report(status, kickoff_log, kickoff_api, seuil_h=None) -> bool:
+    """True si un pari PENDING ne doit plus être tenu : match reporté ou coup d'envoi décalé.
+
+    PST annule toujours. Un décalage inférieur ou égal à seuil_h (défaut FOOT_REPORT_ECART_H)
+    laisse le pari en place. Sans les deux coups d'envoi, seul PST annule.
+    """
+    if str(status or "").strip().upper() == "PST":
+        return True
+    if seuil_h is None:
+        seuil_h = FOOT_REPORT_ECART_H
+    ancien = _parse_kickoff_dt(kickoff_log)
+    nouveau = _parse_kickoff_dt(kickoff_api)
+    if ancien is None or nouveau is None:
+        return False
+    return abs((nouveau - ancien).total_seconds()) > float(seuil_h) * 3600.0
+
+
+async def _annuler_pari_reporte(session, id_m, equipe_pari, h_val, ligue_tag, kickoff_log, kickoff_api, status_short):
+    """Retire un pari PENDING dont le match n'aura pas lieu à la date prévue, pour pouvoir le réanalyser."""
+    async with db_lock:
+        cur = await db_conn.execute(
+            "DELETE FROM paris_log WHERE id_match=? AND equipe=? AND handicap=? AND statut='PENDING'",
+            (id_m, equipe_pari, h_val),
+        )
+        await db_conn.commit()
+        supprime = cur.rowcount
+    if not supprime:
+        return
+    log_info(
+        f"↩️ Report {status_short} : {equipe_pari} ({h_val}) {ligue_tag} "
+        f"annulé — KO {kickoff_log} → {kickoff_api}. Le match sera réanalysé."
+    )
+    await envoyer_telegram_async(
+        session,
+        "↩️ *Pari annulé — match reporté*\n"
+        f"🏷 {ligue_tag}\n"
+        f"💎 {equipe_pari} ({h_val})\n"
+        f"📅 {kickoff_log} → {kickoff_api}\n"
+        "_Le pari est retiré. Le match sera réanalysé à la nouvelle date._",
+    )
+
+
 async def verifier_resultats_matchs(session):
     async with db_lock:
         async with db_conn.execute(
-            "SELECT id_match, equipe, handicap, cote_prise, mise, ligue, equipe_dom, equipe_ext "
+            "SELECT id_match, equipe, handicap, cote_prise, mise, ligue, equipe_dom, equipe_ext, kickoff "
             "FROM paris_log WHERE statut='PENDING'"
         ) as cursor:
             paris = await cursor.fetchall()
 
     if not paris: return
 
-    ids_uniques = list(set(p[0] for p in paris))
-    ids_a_verifier = []
-
-    for id_m in ids_uniques:
-        heure_match = cache_heures_matchs.get(id_m)
-        if heure_match and datetime.now(timezone.utc) < heure_match + timedelta(hours=2):
-            continue
-        ids_a_verifier.append(id_m)
-
-    if not ids_a_verifier: return
+    # Tous les PENDING sont revus à chaque cycle : un report peut être annoncé
+    # alors que le nouveau coup d'envoi est encore dans le futur.
+    ids_a_verifier = list(dict.fromkeys(p[0] for p in paris))
 
     for i in range(0, len(ids_a_verifier), 20):
         lot_ids = ids_a_verifier[i:i+20]
@@ -2413,19 +2454,40 @@ async def verifier_resultats_matchs(session):
         resultats_dict = {f['fixture']['id']: f for f in data['response']}
 
         for p in paris:
-            id_m, equipe_pari, h_val, cote, mise_initiale, ligue_tag, eq_dom_log, eq_ext_log = p
+            id_m, equipe_pari, h_val, cote, mise_initiale, ligue_tag, eq_dom_log, eq_ext_log, kickoff_log = p
             f = resultats_dict.get(id_m)
             if not f: continue
 
             status_short = f['fixture']['status']['short']
+            kickoff_api = f['fixture'].get('date')
+
+            if pari_invalide_si_report(status_short, kickoff_log, kickoff_api):
+                await _annuler_pari_reporte(
+                    session, id_m, equipe_pari, h_val, ligue_tag, kickoff_log, kickoff_api, status_short,
+                )
+                try:
+                    dt_obj = _parse_kickoff_dt(kickoff_api)
+                    if dt_obj is not None:
+                        cache_heures_matchs[id_m] = dt_obj
+                except Exception:
+                    pass
+                continue
 
             # Statuts "en cours / pas encore joué" : rien à régler, on garde le pari PENDING.
-            # PST (reporté) et TBD sont inclus ici — le fixture ID reste stable chez API-Football,
-            # le match finira par repasser à FT une fois rejoué (ou CANC s'il est définitivement annulé).
-            if status_short in ['NS', 'TBD', '1H', 'HT', '2H', 'ET', 'BT', 'P', 'SUSP', 'INT', 'PST']:
+            # TBD reste ici : tant que la date ne bouge pas au-delà du seuil, le pari est conservé.
+            if status_short in ['NS', 'TBD', '1H', 'HT', '2H', 'ET', 'BT', 'P', 'SUSP', 'INT']:
                 try:
-                    dt_obj = datetime.fromisoformat(f['fixture']['date'].replace('Z', '+00:00'))
-                    cache_heures_matchs[id_m] = dt_obj
+                    dt_obj = _parse_kickoff_dt(kickoff_api)
+                    if dt_obj is not None:
+                        cache_heures_matchs[id_m] = dt_obj
+                        if kickoff_api and str(kickoff_api) != str(kickoff_log or ""):
+                            async with db_lock:
+                                await db_conn.execute(
+                                    "UPDATE paris_log SET kickoff=? "
+                                    "WHERE id_match=? AND equipe=? AND handicap=? AND statut='PENDING'",
+                                    (kickoff_api, id_m, equipe_pari, h_val),
+                                )
+                                await db_conn.commit()
                 except Exception:
                     pass
                 continue
@@ -3221,9 +3283,29 @@ async def match_en_fatigue_ah(
     return True, " | ".join(details)
 
 
-_SNAP_DERNIER: dict[tuple, tuple[float, float]] = {}
+_SNAP_DERNIER: dict[tuple, tuple[float, float, float | None]] = {}
 _SNAP_EVENTS_VUS: set[str] = set()
 _SNAP_CHARGE = False
+
+
+def limite_pinnacle(val) -> float | None:
+    """Limite de mise Pinnacle si c'est un nombre fini > 0, sinon None."""
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(x) or x <= 0:
+        return None
+    return x
+
+
+def etat_snapshot(line, price, bet_limit) -> tuple[float, float, float | None]:
+    return (round(float(line), 2), round(float(price), 3), limite_pinnacle(bet_limit))
+
+
+def snapshot_doit_etre_ecrit(dernier, line, price, bet_limit) -> bool:
+    """True si la ligne, la cote ou la limite Pinnacle a changé."""
+    return dernier != etat_snapshot(line, price, bet_limit)
 
 
 def _iso_utc(dt: datetime) -> str:
@@ -3245,18 +3327,18 @@ async def _charger_dernier_snapshots() -> None:
         for eid in evts:
             _SNAP_EVENTS_VUS.add(eid)
             async with db_conn.execute(
-                """SELECT market, selection, line, price FROM odds_snapshots
+                """SELECT market, selection, line, price, bet_limit FROM odds_snapshots
                    WHERE event_id=? ORDER BY ts ASC""",
                 (eid,),
             ) as cur:
-                for mk, sel, line, price in await cur.fetchall():
-                    _SNAP_DERNIER[(eid, mk, sel)] = (float(line), float(price))
+                for mk, sel, line, price, bet_limit in await cur.fetchall():
+                    _SNAP_DERNIER[(eid, mk, sel)] = etat_snapshot(line, price, bet_limit)
 
 
 async def enregistrer_snapshots_ligue(ligue: dict, cotes) -> int:
     """
     Historise toutes les cotes Pinnacle pré-match de la ligue (spreads + totals).
-    Une ligne par sélection seulement si la ligne ou la cote change ; la 1re
+    Une ligne par sélection si la ligne, la cote ou la limite change ; la 1re
     observation d'un event est marquée is_opening=1.
     """
     if not FOOT_SNAPSHOTS_ACTIF or not isinstance(cotes, list):
@@ -3265,6 +3347,7 @@ async def enregistrer_snapshots_ligue(ligue: dict, cotes) -> int:
     now = datetime.now(timezone.utc)
     now_iso = _iso_utc(now)
     rows, evt_rows = [], []
+    n_pin_out, n_pin_lim = 0, 0
     for ev in cotes:
         eid = ev.get("id")
         ko = _parse_kickoff_dt(ev.get("commence_time"))
@@ -3291,11 +3374,19 @@ async def enregistrer_snapshots_ligue(ligue: dict, cotes) -> int:
                     price = round(float(o["price"]), 3)
                 except (KeyError, TypeError, ValueError):
                     continue
+                bet_limit = limite_pinnacle(o.get("bet_limit"))
+                n_pin_out += 1
+                if bet_limit is not None:
+                    n_pin_lim += 1
                 cle = (eid, mk, sel)
-                if _SNAP_DERNIER.get(cle) == (line, price):
+                if not snapshot_doit_etre_ecrit(_SNAP_DERNIER.get(cle), line, price, bet_limit):
                     continue
-                _SNAP_DERNIER[cle] = (line, price)
-                rows.append((eid, ligue.get("id"), mk, sel, line, price, now_iso, hko, int(nouveau)))
+                _SNAP_DERNIER[cle] = etat_snapshot(line, price, bet_limit)
+                rows.append((
+                    eid, ligue.get("id"), mk, sel, line, price, now_iso, hko, int(nouveau), bet_limit,
+                ))
+    if n_pin_out and n_pin_lim == 0:
+        logging.info(f"[SNAP] {ligue.get('nom')} : cotes Pinnacle sans bet_limit")
     if not evt_rows:
         return 0
     async with db_lock:
@@ -3310,8 +3401,8 @@ async def enregistrer_snapshots_ligue(ligue: dict, cotes) -> int:
         if rows:
             await db_conn.executemany(
                 """INSERT INTO odds_snapshots
-                   (event_id, ligue_id, market, selection, line, price, ts, heures_avant_ko, is_opening)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                   (event_id, ligue_id, market, selection, line, price, ts, heures_avant_ko, is_opening, bet_limit)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 rows,
             )
         await db_conn.commit()
@@ -4467,6 +4558,7 @@ async def traiter_une_ligue(session, ligue) -> int:
     url_cotes = (
         f"https://api.the-odds-api.com/v4/sports/{ligue['key']}/odds/"
         f"?apiKey={API_ODDS_KEY}&regions=eu&markets=spreads,totals"
+        f"&includeBetLimits=true"
     )
     cotes = await fetch_async(session, url_cotes)
     n_snap = await enregistrer_snapshots_ligue(ligue, cotes)
