@@ -179,6 +179,153 @@ def creer_graphique_pl_marche(
     return fig
 
 
+def masque_clv_ok(df: pd.DataFrame) -> pd.Series:
+    """Tickets dont la clôture a été relevée. Sans CLV_OK (journal 2026) : CLV non nulle."""
+    clv = pd.to_numeric(df["CLV_Fermeture"], errors="coerce")
+    ancien = clv.notna() & (clv != 0)
+    if "CLV_OK" not in df.columns:
+        return ancien
+    ok = df["CLV_OK"].astype(str).str.upper().str.strip()
+    return ok.eq("OUI").where(df["CLV_OK"].notna(), ancien)
+
+
+def preparer_calibration_mlb(df_termines: pd.DataFrame) -> pd.DataFrame:
+    """
+    Journal MLB clôturé → p_model + outcome pour Brier / calibration.
+    p_model = Edge(%)/100 + 1/Cote  (edge journalisé à la prise).
+    """
+    if df_termines is None or df_termines.empty:
+        return pd.DataFrame()
+    need = {"Cote", "Result"}
+    if not need.issubset(df_termines.columns):
+        return pd.DataFrame()
+
+    out = df_termines[df_termines["Result"].isin(["✅ GAGNÉ", "❌ PERDU"])].copy()
+    if out.empty:
+        return pd.DataFrame()
+
+    out["Cote"] = pd.to_numeric(out["Cote"], errors="coerce")
+    if "Edge_Pct" in out.columns:
+        edge = pd.to_numeric(out["Edge_Pct"], errors="coerce")
+    elif "Edge" in out.columns:
+        edge = out["Edge"].apply(
+            lambda v: pd.to_numeric(
+                str(v).replace("%", "").replace(",", "."), errors="coerce"
+            )
+        )
+    else:
+        return pd.DataFrame()
+
+    # Edge journalisé en points de % (ex. 8.5) → fraction
+    out["p_model"] = (edge / 100.0) + (1.0 / out["Cote"])
+    if "P_Modele" in out.columns:  # proba journalisée (hors push), plus exacte
+        out["p_model"] = pd.to_numeric(out["P_Modele"], errors="coerce").fillna(out["p_model"])
+    out["p_close"] = float("nan")
+    if "P_Close_Novig" in out.columns:
+        out["p_close"] = pd.to_numeric(out["P_Close_Novig"], errors="coerce").where(masque_clv_ok(out))
+    out = out[out["p_model"].between(0.05, 0.95)]
+    out["outcome"] = (out["Result"] == "✅ GAGNÉ").astype(float)
+    out["edge_pct"] = edge
+    return out
+
+
+def calculer_brier_score(df_cal: pd.DataFrame) -> float | None:
+    if df_cal is None or df_cal.empty:
+        return None
+    if "p_model" not in df_cal.columns or "outcome" not in df_cal.columns:
+        return None
+    return float(((df_cal["p_model"] - df_cal["outcome"]) ** 2).mean())
+
+
+def calibration_par_probabilite_mlb(
+    df_cal: pd.DataFrame,
+    bin_width: float = 0.05,
+    p_min: float = 0.40,
+    p_max: float = 0.80,
+) -> pd.DataFrame:
+    if df_cal is None or df_cal.empty:
+        return pd.DataFrame()
+    rows = []
+    p = p_min
+    while p < p_max:
+        hi = min(p + bin_width, p_max)
+        sub = df_cal[(df_cal["p_model"] >= p) & (df_cal["p_model"] < hi)]
+        if not sub.empty:
+            rows.append({
+                "Tranche": f"{p:.0%}-{hi:.0%}",
+                "p_pred": float(sub["p_model"].mean()),
+                "p_reel": float(sub["outcome"].mean()),
+                "N": len(sub),
+            })
+        p = hi
+    return pd.DataFrame(rows)
+
+
+def tableau_brier_par_segment(
+    df_cal: pd.DataFrame,
+    col_segment: str,
+    min_n: int = 3,
+) -> pd.DataFrame:
+    if df_cal is None or df_cal.empty or col_segment not in df_cal.columns:
+        return pd.DataFrame()
+    rows = []
+    for seg, sub in df_cal.groupby(col_segment, dropna=False):
+        if len(sub) < min_n:
+            continue
+        brier = calculer_brier_score(sub)
+        ligne_close = {}
+        if "p_close" in sub.columns and sub["p_close"].notna().any():
+            c = sub[sub["p_close"].notna()]  # mêmes tickets des deux côtés
+            ligne_close = {
+                "N close": len(c),
+                "Brier modèle (N close)": round(calculer_brier_score(c), 4),
+                "Brier close": round(float(((c["p_close"] - c["outcome"]) ** 2).mean()), 4),
+            }
+        rows.append({
+            "Segment": seg,
+            "N": len(sub),
+            "Brier": round(brier, 4) if brier is not None else None,
+            **ligne_close,
+            "p_modèle %": round(sub["p_model"].mean() * 100, 1),
+            "WR %": round(sub["outcome"].mean() * 100, 1),
+            "Gap pp": round((sub["outcome"].mean() - sub["p_model"].mean()) * 100, 1),
+        })
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values("Brier")
+
+
+def creer_graphique_calibration_prob_mlb(df_bins: pd.DataFrame) -> go.Figure:
+    fig = go.Figure()
+    if df_bins is None or df_bins.empty:
+        return fig
+    fig.add_trace(go.Scatter(
+        x=df_bins["p_pred"],
+        y=df_bins["p_reel"],
+        mode="markers+text",
+        text=df_bins["N"].astype(str),
+        textposition="top center",
+        marker=dict(size=10, color="#00BFFF"),
+        name="Observé",
+    ))
+    fig.add_trace(go.Scatter(
+        x=[0.4, 0.8],
+        y=[0.4, 0.8],
+        mode="lines",
+        line=dict(color="#888", dash="dash"),
+        name="Parfait",
+    ))
+    fig.update_layout(
+        xaxis_title="Probabilité modèle",
+        yaxis_title="Fréquence réelle",
+        xaxis=dict(tickformat=".0%", range=[0.35, 0.85]),
+        yaxis=dict(tickformat=".0%", range=[0.35, 0.85]),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    appliquer_theme_dark(fig)
+    return fig
+
+
 def creer_graphique_clv_cumule(
     df_clv: pd.DataFrame,
     col_marche: str = "Type_Marche",
