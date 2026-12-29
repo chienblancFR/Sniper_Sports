@@ -1,0 +1,533 @@
+# Does Closing Line Value Predict Betting Profit? Evidence From 98,000 Football Matches
+
+Will Sackfield, Open Family Office · https://open-familyoffice.com/research/closing-line-
+value
+
+## Abstract
+
+Bettors and bookmakers treat closing line value, the gap between the
+price a bettor took and the market's final price, as a sign of skill, but
+among the work we have reviewed we found no test that it predicts profit.
+We test it on 98,493 European football matches from 2012 to 2025, with
+Pinnacle's closing odds as the market's final price. Bet by bet, realised
+return rose one for one with the return that closing line value implies.
+The slope was 1.02, with a 95% interval from 0.93 to 1.12, and it was
+consistent with 1 in each of 13 seasons. A bet's profit is about 240 to 320
+times as noisy as its closing line value, so a record of closing line value
+reaches the same precision with far fewer bets. Across 1,498 pairs of
+seasons, a betting rule's closing line value in one season ranked its return
+in the next with a correlation of 0.31, against 0.13 for its own past
+return. That advantage came from differences between kinds of rule:
+within one kind of rule in one league, neither measure predicted the next
+season. Removing the margin in proportion biased closing line value
+against favourites and towards longshots, and Shin's method removed
+most of that bias. In over/under 2.5 goals, closing line value also
+predicted profit, with a slope of 1.19, above 1. Against Betfair's exchange
+close in 2024/25, the slopes were consistent with 1 but too imprecise to
+tell the two closes apart. The shortfall at large closing line value was
+largest per bet where the best price stood far above the second best,
+which fits stale quotes.
+
+**Status:** Published 2026-11-30. Changes since are in the addenda at the end.
+
+## 1 Introduction
+
+A bettor's record is short and noisy. A football bet that wins pays several times its stake
+and otherwise loses it all, so a return measured over a few hundred bets says little about
+skill. Records can also end early: bookmakers limited the accounts of Kaunitz et al. (2017)
+after they won. Bettors therefore look for an earlier signal. One is *closing line value*
+(CLV): the log of the price a bettor took over the fair price implied by the market's last
+odds before the match starts. If the closing line is the market's best forecast, a bettor who
+keeps beating it should profit in the long run, and should see that in far fewer bets than
+profit itself needs.
+
+The argument rests on an assumption that needs testing: that the closing line is an
+unbiased forecast of each outcome's chance. If it is, a bet's expected return is \(e^{\text{CLV}} - 1\). If
+it is not, for example because closing odds still carry a favourite–longshot bias (Snowberg
+
+1
+
+https://open-familyoffice.com/research/closing-line-value/index.html
+
+& Wolfers, 2010), CLV may mislead. Whether a bettor's CLV in one period predicts their profit in the next, and better than their past profit does, we have not found measured in the work we have reviewed.
+
+This paper measures both on public data. Its contributions are:
+
+a test, over 883,577 bets on 98,493 matches in 22 European divisions, of whether a bet's realised return follows the return that Pinnacle's closing odds imply, by bin of CLV, by season and for three prices a bettor could take.
+a measure of how much noisier profit is than CLV, and so how many more bets it needs.
+a test of whether a betting rule's CLV in one season predicts its return in the next, against its past return, across kinds of rule and within one kind in one league.
+the returns and CLV of simple rules, including a rule in the spirit of Kaunitz et al. (2017), which show where CLV and profit part.
+the same tests in the over/under and Asian handicap markets and against Betfair's exchange close, and a test of whether stale prices explain the shortfall at large CLV.
+
+The question is the sixth of the project's research questions, *Closing line value*.
+
+## 2 Related work
+
+Kaunitz et al. (2017) bet on football where one bookmaker's odds beat the market average by enough (review). Their backtest made money, and their paper and real-money bets gained too, although that live result was not significant (p = 0.089 against random bets). Bookmakers then limited their accounts. Their rule treats the market's consensus as the fair price, as CLV treats the closing line. Their edge also fell from 9.9% hours before kick-off to 3.5% at the close, which is a closing-line effect in itself. Our value rules follow the same idea, with Pinnacle's pre-match price as the reference.
+
+Wunderlich and Memmert (2020) argue that betting returns measure profitability, not accuracy, and that a return should be tested against random bets (review). The review notes that CLV does not depend on the outcome, so it has less noise than profit. Our random bettors and our measure of noise follow from that argument.
+
+Angelini and De Angelis (2019) tested the efficiency of football odds in 11 European leagues with a forecast-error regression (review). They found mean odds largely efficient, and with the best of 41 bookmakers they reported a favourite–longshot bias in three leagues that they judged profitable, though no mean return was significant. Our bet-level regression is the same kind of test, applied to the closing line. The review warns that the best of many quotes picks up stale or mistaken prices, which our results on the best listed price also suggest.
+
+Snowberg and Wolfers (2010) show that odds overprice longshots and underprice favourites (review). Štrumbelj (2014) found that probabilities from Shin's model are more accurate than those from basic normalisation, by a small margin (review). Shin's method takes more of the margin from longshots, so it should correct the bias in a fair price. We remove the closing margin both ways.
+
+The data are football-data.co.uk's season files (review), which give Pinnacle's closing odds for home, draw and away from 2012/13.
+
+2
+
+https://github.com/8W9aG/open-familyoffice/blob/main/docs/research-questions.md
+https://github.com/8W9aG/open-familyoffice/blob/main/docs/literature/beating-the-bookies.md
+https://github.com/8W9aG/open-familyoffice/blob/main/docs/literature/betting-returns-accuracy.md
+https://github.com/8W9aG/open-familyoffice/blob/main/docs/literature/football-betting-efficiency.md
+https://github.com/8W9aG/open-familyoffice/blob/main/docs/literature/favourite-longshot-bias.md
+https://github.com/8W9aG/open-familyoffice/blob/main/docs/literature/shin-betting-odds.md
+https://github.com/8W9aG/open-familyoffice/blob/main/docs/literature/football-data.md
+
+## 3 Method
+
+**Data.** We use the 22 European divisions of football-data.co.uk, the 2012/13 to 2024/25
+seasons: 100,234 matches, of which 98,493 have a result and Pinnacle's closing odds on all
+three outcomes. Each match has pre-match odds from several bookmakers, taken "after
+market opening": on Friday afternoon for a weekend match and on Tuesday afternoon for
+a midweek one, without the minute. The data page notes that Pinnacle's odds are
+unreliable from 23 July 2025, after our last season. The files are cached locally and are
+not part of the repository. Only derived results are.
+
+**Prices.** For each match and outcome (home, draw, away) a bettor could take one of three
+pre-match prices: Pinnacle's, Bet365's, or the best price among the listed bookmakers.
+The best price leaves out Betfair's exchange, whose prices come before its commission.
+That gives 883,577 bets.
+
+**Fair closing probability.** Pinnacle's closing odds \(c_o\) for the three outcomes imply
+probabilities \(1 / c_o\) that sum to more than 1, by the bookmaker's margin. We remove the
+margin in proportion,
+
+\[ q_o = \frac{1 / c_o}{\sum_k 1 / c_k}, \]
+
+and, as a check, by Shin's method, which takes more of the margin from longshots.
+Pinnacle's close is the usual benchmark for football. It is still one bookmaker's price, and
+Štrumbelj (2014) found Betfair's exchange the more accurate source in football.
+
+**Closing line value and profit.** A bet on outcome \(o\) at odds \(p\) has
+
+\[ \mathrm{CLV} = \ln (p q_o), \quad \mathrm{profit} = p 1\{o\ \mathrm{wins}\} - 1. \]
+
+If \(q_o\) is the outcome's true probability, the bet's expected profit is \(p q_o - 1 = e^{\mathrm{CLV}} - 1\).
+
+**Bet level.** We regress profit on \(e^{\mathrm{CLV}} - 1\) for each price. An unbiased closing line gives an
+intercept of 0 and a slope of 1. Bets on the same day share news and the same market
+conditions, so the 95% intervals come from 1,000 bootstrap resamples of whole match
+dates. We repeat the fit for each season, and compare the realised and expected returns
+by bin of CLV.
+
+**Bettor level.** A *bettor* here is a simple rule applied in one league. The value rules take
+the best listed price when it beats Pinnacle's own pre-match fair price by a margin of 0%,
+2%, 5% or 10%. Two rules back the favourite (Pinnacle's pre-match odds below 1.6) or
+the longshot (above 5) at Bet365. Three back every home, draw or away outcome at
+Bet365. For each rule with at least 50 bets in a season and in the next, we take its mean
+CLV and its return in the first season and its return in the second. We compare how well
+each first-season measure ranks the second season's return, by Spearman's rank
+correlation. The rules in a league share its matches, so the intervals come from 1,000
+bootstrap resamples of whole leagues. Kinds of rule differ by design, so we repeat the test
+after taking out the mean of each kind of rule in each league. As a null, 20 random
+bettors per league each take a tenth of Bet365's prices at random. They enter the rule
+totals, but not the ranking test, where many identical random rules would count each
+league many times.
+
+**Setup.** The experiments are scripts/clv_experiments.py, and the figures
+scripts/clv_figures.py. The random bettors' seed is 33. The follow-up's experiments are
+
+3
+
+scripts/clv_followup.py, with seed 793. Appendix A gives the commands.
+
+## 4 Does a bet's closing line value predict its profit?
+
+The first question is whether a bet earns what its CLV says. Figure 1 plots the mean
+realised return of each bin of CLV against the mean return that the closing line expects,
+for the three prices.
+
+Scatter plot of realised mean return against expected return, e^CLV − 1, for 883,577 bets at three prices on 98,493 football matches, 2012–2025, by CLV bin, with 95% intervals over match dates. The three price series—Pinnacle's price (blue), Bet365's price (orange), and best listed price (green)—closely follow the grey perfect-forecast line. The annotation states: “Bets earn what the closing line says: slope 1.02, 95% interval 0.93 to 1.12”.
+
+| expected return, e^CLV − 1 | Pinnacle's price (mean realised return) | Bet365's price (mean realised return) | best listed price (mean realised return) |
+| --- | --- | --- | --- |
+| −0.25 | ~−0.27 | ~−0.29 | ~−0.26 |
+| −0.13 | ~−0.15 | ~−0.14 | ~−0.16 |
+| −0.05 | ~−0.02 | ~−0.01 | ~−0.02 |
+| 0.00 | ~0.00 | ~0.00 | ~0.00 |
+| 0.05 | ~0.04 | ~0.04 | ~0.04 |
+| 0.14 | ~0.12 | ~0.15 | ~0.13 |
+| 0.31 | ~0.28 | ~0.29 | ~0.26 |
+
+**Figure 1.** Realised mean return against the mean \(e^{\text{CLV}} - 1\) that Pinnacle's closing odds
+expect, by bin of CLV, for bets at Pinnacle's, Bet365's and the best listed price, with 95%
+intervals over match dates. The grey line is a perfect forecast. The animation adds one
+price at a time.
+
+## Table 1. The regression of profit on \(e^{\text{CLV}} - 1\), all seasons, with 95% intervals over match dates.
+
+| Price | Bets | Intercept | Slope |
+| --- | --- | --- | --- |
+| Pinnacle's, proportional margin | 292,971 | −0.0093 (−0.0132 to −0.0051) | 1.02 (0.93 to 1.12) |
+| Pinnacle's, Shin's margin | 292,971 | −0.0037 (−0.0076 to 0.0003) | 1.03 (0.94 to 1.12) |
+| Bet365's | 295,127 | −0.0025 (−0.0081 to 0.0026) | 1.11 (1.02 to 1.19) |
+| Best listed | 295,479 | −0.0103 (−0.0139 to −0.0070) | 1.00 (0.91 to 1.09) |
+
+Realised returns followed the closing line closely (Table 1). At Pinnacle's prices the slope
+was 1.02, and the interval from 0.93 to 1.12 held 1. At the best listed price it was 1.00.
+Bet365's slope of 1.11 excludes 1 narrowly: its bets with high CLV paid a little more than
+the close implied. Fitted season by season with the proportional margin, every price's
+slope was consistent with 1 in each of the 13 seasons. Those intervals are wide, from 0.41
+to 0.82, so this is consistency, not a sharp confirmation.
+
+4
+
+The intercept carries the one clear bias. With the margin removed in proportion,
+Pinnacle's bets returned about 0.9% less than CLV implied, an interval that excludes
+zero. With Shin's method the gap shrank to 0.4%, and its interval held zero. Proportional
+removal leaves too much of the margin on longshots, so it overstates their fair chance, as
+the favourite–longshot bias predicts.
+
+The largest values of CLV at the best listed price were the least reliable. Bets there with a
+CLV from 0.05 to 0.10 were expected to return 7.4% and returned 4.3% (2.4% to 6.3%).
+Above 0.20 they were expected to return 32.6% and returned 25.6%, with a wide interval.
+A bettor who sees a very large CLV at the best price should expect less than it says.
+
+## 5 How much noisier is profit than closing line value?
+
+The second question is how many bets each measure needs. A bet's profit is −1 if it is lost
+and several times its stake if it wins, so its standard deviation is large. A bet's CLV varies
+far less. Table 2 gives both.
+
+## Table 2. Standard deviation per bet of CLV and of profit, and the square of their ratio.
+
+| Price | Standard deviation of CLV | Standard deviation of profit | Ratio squared |
+| --- | --- | --- | --- |
+| Pinnacle's | 0.087 | 1.56 | 319 |
+| Bet365's | 0.098 | 1.51 | 239 |
+| Best listed | 0.089 | 1.59 | 318 |
+
+The number of bets needed to tell a given mean from zero grows with the square of the
+standard deviation. So, by Table 2, a mean of profit needs about 240 to 320 times as
+many bets as a mean of CLV to reach the same standard error. Because the slopes in
+Table 1 are near 1, the two means estimate nearly the same quantity, the bet's expected
+return. To tell a 2% edge from none at two standard errors, profit at Pinnacle's prices
+needs about 24,000 bets, and CLV about 76, if the closing line is unbiased for those bets.
+
+## 6 Does a bettor's closing line value predict next season's return?
+
+The third question is whether CLV helps rank bettors, not only bets. Figure 2 compares
+two predictors of a rule's return next season: its CLV this season, and its return this
+season.
+
+5
+
+**Across kinds of rule, CLV ranks next season's return better than past return does.**
+**Within one kind of rule in one league, neither does**
+
+Rank correlation with next season's return, per rule and league, 95% intervals over
+leagues. Left: all rules. Right: within each kind of rule in each league
+
+Bar chart comparing Spearman rank correlations with next season's return for this season's CLV (blue) and this season's return (orange), with 95% intervals over leagues, across all rules and within each kind of rule in each league. CLV has a higher correlation than past return for all rules, while both measures have correlations near zero within each kind of rule in each league.
+
+| Category | this season's CLV (correlation) | this season's return (correlation) |
+| --- | --- | --- |
+| all rules: ≥ 50 bets | ~0.31 | ~0.13 |
+| all rules: ≥ 200 bets | ~0.29 | ~0.12 |
+| within kind and league: ≥ 50 bets | ~0.02 | ~-0.08 |
+| within kind and league: ≥ 200 bets | ~0.04 | ~-0.08 |
+
+**Figure 2.** Spearman's rank correlation of a rule's return next season with its CLV this
+season (blue) and its return this season (orange), with 95% intervals over leagues. The
+rules have at least 50 or at least 200 bets in each season. Left: all rules. Right: within each
+kind of rule in each league.
+
+**Table 3.** Rank correlation with next season's return, with 95% intervals over leagues, and
+the share of rules whose sign next season matched.
+
+| Rules | Pairs | CLV | Return | Sign right, CLV | Sign right, return |
+| --- | --- | --- | --- | --- | --- |
+| All, at least 50 bets | 1,498 | 0.31 (0.25 to 0.36) | 0.13 (0.06 to 0.19) | 68% | 61% |
+| All, at least 200 bets | 741 | 0.29 (0.22 to 0.34) | 0.12 (0.04 to 0.19) | 75% | 64% |
+| Within kind and league, at least 50 bets | 1,498 | 0.02 (−0.03 to 0.07) | −0.08 (−0.13 to −0.02) | 51% | 48% |
+| Within kind and league, at least 200 bets | 741 | 0.04 (−0.01 to 0.10) | −0.08 (−0.14 to −0.03) | 52% | 48% |
+
+Across all rules, CLV predicted a rule's next season better than its own return did (Table
+3). With at least 50 bets, the rank correlation was 0.31 for CLV and 0.13 for return, and
+CLV called the sign of next season's return right 68% of the time, against 61%. This
+comparison mixes kinds of rule: the value rules have positive CLV by design, and the
+others negative. Within one kind of rule in one league, the picture changes. There, neither
+measure predicted the next season. CLV's correlation was 0.02 and 0.04, with intervals
+that held zero, and past return's was slightly negative, −0.08. So CLV told the kinds of
+betting that pay from those that do not, better than past profit did. It did not tell one
+rule of a kind from another.
+
+6
+
+## 7 Where do closing line value and profit part?
+
+The last question is where CLV misleads. Table 4 gives each rule's mean CLV and return
+over every league and season.
+
+## Table 4. Mean CLV and return of each rule, all leagues and seasons, with a 95% interval on the return over league-seasons.
+
+| Rule | Bets | Mean CLV | Return |
+| --- | --- | --- | --- |
+| Value, any margin | 43,695 | 0.012 | 0.009 (−0.008 to 0.027) |
+| Value, 2% margin | 19,240 | 0.029 | 0.012 (−0.015 to 0.039) |
+| Value, 5% margin | 6,846 | 0.054 | 0.038 (−0.022 to 0.094) |
+| Value, 10% margin | 1,980 | 0.092 | −0.035 (−0.170 to 0.096) |
+| Favourite, Bet365 | 16,094 | −0.047 | −0.018 (−0.028 to −0.008) |
+| Longshot, Bet365 | 33,501 | −0.099 | −0.149 (−0.174 to −0.123) |
+| Home, Bet365 | 97,577 | −0.062 | −0.058 (−0.067 to −0.051) |
+| Draw, Bet365 | 97,587 | −0.057 | −0.059 (−0.069 to −0.048) |
+| Away, Bet365 | 97,587 | −0.072 | −0.082 (−0.094 to −0.070) |
+| Random, Bet365 | 590,163 | −0.064 | −0.060 (−0.064 to −0.057) |
+
+For most rules, the mean return sat close to the mean CLV (Table 4). The random
+bettors had a CLV of −6.4% and returned −6.0%: Bet365's margin, plus how far its price
+moved from Pinnacle's close. Two departures stand out. First, the favourite and longshot
+rules split in opposite directions. Favourites returned −1.8% against a CLV of −4.7%, and
+longshots −14.9% against −9.9%. Proportional removal of the margin misprices both, as
+Table 1's intercept suggests. Second, the value rules kept a positive CLV that grew with
+the margin, up to 9.2%, but their returns did not grow with it. At a margin of 10% the
+return was −3.5%, although its interval is wide and holds the CLV. Together with Figure
+1, this suggests that the largest apparent edges at the best listed price are partly prices
+that the close does not support, such as stale quotes. The section on stale prices below
+tests this.
+
+## 8 Does the result hold in other markets and against another close?
+
+The main test used one market and one closing price. This section asks whether the result
+holds in two other football markets and against an exchange's close. The two markets are
+over/under 2.5 goals and the Asian handicap. In the Asian handicap, one side receives a
+head start of a set number of goals. The season files give Pinnacle's closing prices in both
+markets from 2019/20, so this part covers six seasons.
+
+**Setup.** Each market has two outcomes, and the fair closing probabilities come from
+Pinnacle's closing prices with the margin removed in proportion. The best price is the
+files' market maximum, because the files list only Bet365's and Pinnacle's prices in these
+markets. That maximum may include prices that the home/draw/away test leaves out,
+such as Betfair's, so the two best prices are not strictly comparable. An Asian handicap
+bet counts only on a half line, such as −0.5 or +1.5, because a whole or a quarter line can
+return the stake, which \(e^{\text{CLV}} - 1\) does not allow for. Its closing line must also equal the
+line of the taken price. The bettor test uses the main study's rules except the longshot
+rule: the four value rules, a favourite rule, one rule for each outcome at Bet365's price,
+
+7
+
+and 20 random bettors. The within-kind test takes out each kind's mean in each league
+over all its seasons, including the next season. So it leans below 0 even with no
+information. A simulation of pure noise in the same design measures how far. For the
+second close, the files give Betfair's exchange closing prices for 2024/25 only. We remove
+its small margin in proportion, and score the same matches against Pinnacle's close as
+well, so that the two closes see the same bets.
+
+Point-and-interval chart of the slope of a bet's profit on e^CLV − 1, at Pinnacle's price, Bet365's price, and the best listed price, with 95% intervals over match dates. A slope of 1 is an unbiased close. The 2024/25 comparisons use two closes. The over/under 2.5 slopes are above 1, while the Asian handicap slopes are below 1.
+
+| Category | Pinnacle's price (slope) | Pinnacle's price (95% interval lower) | Pinnacle's price (95% interval upper) | Bet365's price (slope) | Bet365's price (95% interval lower) | Bet365's price (95% interval upper) | best listed price (slope) | best listed price (95% interval lower) | best listed price (95% interval upper) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| home/draw/away | ~1.02 | ~0.93 | ~1.12 | ~1.12 | ~1.02 | ~1.20 | ~1.00 | ~0.90 | ~1.10 |
+| over/under 2.5 | ~1.19 | ~1.02 | ~1.35 | ~1.20 | ~1.08 | ~1.32 | ~1.18 | ~1.05 | ~1.31 |
+| Asian handicap | ~0.52 | ~0.04 | ~1.04 | ~0.65 | ~0.10 | ~1.15 | ~0.60 | ~0.15 | ~1.10 |
+| 2024/25, Pinnacle | ~0.88 | ~0.65 | ~1.20 | ~1.10 | ~0.82 | ~1.35 | ~0.90 | ~0.65 | ~1.25 |
+| 2024/25, Betfair | ~0.83 | ~0.55 | ~1.15 | ~0.95 | ~0.70 | ~1.25 | ~0.87 | ~0.65 | ~1.15 |
+
+**Figure 3.** The slope of a bet's profit on \(e^{\mathrm{CLV}} - 1\), at Pinnacle's, Bet365's and the best
+listed price, with 95% intervals over match dates. The first group is the main test (Table
+1). The next two are the other markets, against Pinnacle's close in each, from 2019/20.
+The last two score the same 2024/25 home/draw/away bets against Pinnacle's and
+Betfair's closes. A slope of 1 is an unbiased close.
+
+**Table 5.** The slope at Pinnacle's price and the bettor test in each market, with 95%
+intervals. The bettor test uses rules with at least 50 bets in each of two seasons.
+
+| Market | Matches | Slope at Pinnacle's price | Pairs | CLV, all rules | Return, all rules | CLV, within kind | Return, within kind |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Home/draw/away, 2012–2025 | 98,493 | 1.02 (0.93 to 1.12) | 1,498 | 0.31 (0.25 to 0.36) | 0.13 (0.06 to 0.19) | see Table 3 | see Table 3 |
+| Over/under 2.5, 2019–2025 | 45,540 | 1.19 (1.02 to 1.35) | 355 | 0.12 (−0.02 to 0.25) | −0.03 (−0.15 to 0.09) | −0.19 (−0.33 to −0.04) | −0.24 (−0.36 to −0.13) |
+| Asian handicap, half lines, 2019–2025 | 6,277 | 0.52 (0.04 to 1.04) | 68 | −0.10 (−0.39 to 0.17) | 0.09 (−0.26 to 0.42) | −0.11 (−0.60 to 0.41) | −0.24 (−0.62 to 0.18) |
+
+**Result.** In over/under, CLV predicted profit, but bets earned more than their CLV
+implied: the slope was 1.19 at Pinnacle's price, with an interval of 1.02 to 1.35, and 1.18
+and 1.20 at the other two (Figure 3). Every interval excludes 1, which suggests that in
+
+8
+
+this market the close understates what a large CLV is worth. Unlike home/draw/away, over/under showed no shortfall at large CLV: best-price bets with a CLV of 0.10 to 0.20 returned 15.8% against 13.6% expected. The Asian handicap's half lines gave only 6,277 matches. Their slopes of 0.52 to 0.63 have intervals that exclude 0 and only just reach 1, and best-price bets with a CLV of 0.05 to 0.10 returned 1.3% against 7.1% expected. So CLV carried information there too, but the market may show a shortfall that this sample is too small to establish.
+
+Against Betfair's close, the 2024/25 slopes were 0.83 at Pinnacle's price, 0.98 at Bet365's and 0.88 at the best price. On the same bets, Pinnacle's close gave 0.91, 1.10 and 0.93 (Figure 3). Every interval holds 1, and each pair overlaps almost entirely. But the intervals are about 0.5 wide, and the two closes are not independent, so one season is too imprecise to show whether the main result depends on Pinnacle.
+
+The bettor test was weaker in over/under (Table 5). Across all rules, CLV ranked next season's return at 0.12, with an interval that holds 0, against −0.03 for past return. Within one kind of rule in one league, both measures ranked it negatively, at −0.19 and −0.24. On pure noise with six seasons, the same test gave 0.01 for CLV and −0.09 for return, so both values lie below what the test's construction alone gives. We do not have an explanation for that. The Asian handicap gave too few pairs for the test to say anything.
+
+**Reading.** Bet by bet, CLV predicted profit in over/under 2.5 goals as well, with a slope above 1. One season of Betfair's close was too imprecise to test whether the result depends on Pinnacle's. The bettor-level advantage of CLV did not carry over clearly. That may be because over/under has fewer kinds of rule, and the main test's advantage came from telling kinds apart. It may also be the smaller sample: 355 pairs over six seasons, against 1,498 over 13.
+
+**9 Is the shortfall at large closing line value stale prices?**
+
+The main test found that bets with a CLV above 0.05 at the best listed price returned less than their CLV implied (Figure 1, Table 4). One explanation is stale prices. A bookmaker that has not yet moved its price after news can show a price far above the rest, which gives a large CLV but no real edge. A stale price should stand alone, well above every other bookmaker's price.
+**Setup.** For each home/draw/away bet at the best listed price against Pinnacle's close, we take the gap between the best price and the second-best price, as ln(best / second best). We split the bets with a CLV above 0.05 into four bins of this gap, and compare the mean return that CLV implies with the realised return. As a check, we also take the second-best price in place of the best, which drops any quote that stands alone.
+
+9
+
+Grouped bar chart comparing expected return (e^CLV − 1, grey) and realised return (blue, with 95% intervals) for best-price home/draw/away bets with CLV above 0.05, 2012–2025, grouped by the gap between the best and second-best price. The largest shortfall occurs where the best price stands alone (gap ≥ 0.06), with expected return 7.8 points above realised return; the shortfall is about 2 points elsewhere.
+
+| Category | Bets | expected, e^CLV − 1 | realised return |
+| --- | --- | --- | --- |
+| 0.00 to 0.01 | 12,633 | ~0.11 | ~0.08 |
+| 0.01 to 0.03 | 15,371 | ~0.11 | ~0.09 |
+| 0.03 to 0.06 | 10,985 | ~0.12 | ~0.10 |
+| gap ≥ 0.06 | 6,084 | ~0.17 | ~0.09 |
+| second best | 30,078 | ~0.12 | ~0.10 |
+
+**Figure 4.** Best-price home/draw/away bets with a CLV above 0.05, 2012–2025, by the
+gap between the best and the second-best price. Grey bars give the mean \(e^{\mathrm{CLV}} - 1\), and
+blue bars the realised return with its 95% interval over match dates. The last pair takes
+the second-best price for every bet whose CLV at that price is above 0.05.
+
+**Result.** The shortfall per bet was largest where the best price stood alone (Figure 4).
+Where the gap was 0.06 or more, the bets' CLV implied a return of 16.5%, and they
+returned 8.7%, a shortfall of 7.8 points whose interval excludes the expected return.
+Where the gap was smaller, the shortfall was 1.7 to 2.6 points, and each bin's interval
+holds its expected return. Those bins hold more bets, so they still account for about 63%
+of the total shortfall. At the second-best price, the shortfall was 1.4 points, for bets that
+implied 11.4% and returned 10.0%.
+
+**Reading.** Stale or wrong quotes fit the largest shortfall per bet, where the best price
+stood far above every other. We did not observe the quotes' times, so we cannot show
+that they were stale. They do not explain the whole shortfall: about 2 points per bet
+remain where the gap is small, which no single bin can tell from 0. That part may come
+partly from the proportional method's bias, which the main test found. So a bettor who
+measures CLV at the best listed price can drop a price that stands far above the rest, or
+measure CLV at the second-best price.
+
+## 10 Discussion
+
+Taken together, the results support CLV as an early measure of the expected return of a
+bet, under two conditions, and they limit what it says about a bettor. Bet by bet, the
+closing line was close to an unbiased forecast of return: the slope was near 1 at Pinnacle's
+and the best price, and a little above 1 at Bet365's. Profit needs a few hundred times as
+many bets to reach the same precision. So a project that judges a betting strategy by its
+profit alone will wait far longer for an answer, and may be limited by bookmakers before
+it arrives.
+
+10
+
+The two conditions are the margin and the size of the edge. Removing the margin in
+proportion biases CLV against favourites and towards longshots, by about 0.9% overall
+and by more at the extremes. Shin's method removes most of that bias. And the largest
+values of CLV, at the best listed price, overstated the return, and most of all, per bet,
+where the best price stood far above the second best. A measure that is unbiased on
+average can still mislead for the selection a strategy makes, if the strategy selects the bets
+where the reference price is most likely wrong.
+
+At the level of a bettor, CLV ranked kinds of rule better than past profit did, but within
+one kind of rule in one league it carried no information about next season. That is what
+an efficient market predicts for rules that differ only by chance, so it does not show that
+CLV fails for a real bettor with a real edge. It does show that CLV's advantage in our test
+came from telling paying kinds of bet from losing ones.
+
+There are other explanations to weigh. The pre-match prices are snapshots, not the price
+a bettor would take, and the best listed price assumes accounts at every bookmaker with
+no limits. The closing price is one bookmaker's, with a margin, and one season of Betfair's
+exchange close could not tell it apart from Pinnacle's. And our bettors are mechanical
+rules, not people: a person's CLV may carry different information from a rule's.
+
+## 11 Limitations
+
+• **Rules, not real bettors.** The bettors are simple rules per league. Real bettors
+choose bets in ways that may correlate with when the closing line is wrong.
+
+• **Snapshot prices.** The taken prices are football-data.co.uk's pre-match snapshots, not
+timed bets. The best price assumes a bettor could take any listed quote in size.
+
+• **One season for the second close.** Betfair's exchange close is in the files for
+2024/25 only. That season could not tell Betfair's close from Pinnacle's.
+
+• **Football only.** Home/draw/away, over/under 2.5 goals and the Asian handicap in 22
+European divisions. Other sports are not tested. The Asian handicap test uses half
+lines only, which gives few matches.
+
+• **The within-kind test leans below 0.** It takes out each kind's mean over all of a
+league's seasons, next season's included. On pure noise over 13 seasons it gave —0.04
+for past return and about 0 for CLV. The main test's within-kind return of —0.08 is
+close to that, so it shows no reversal beyond the construction.
+
+• **No quote times.** The stale-price test uses the gap to the second-best price. The files
+give no time for each quote, so the test cannot show that a quote was stale.
+
+• **No account limits.** The data show no limits, which is why CLV matters, but the
+paper cannot measure how often they bind.
+
+• **Seasons as periods.** The bettor test uses a season as a period. Shorter periods
+would give more pairs but fewer bets in each.
+
+## 12 Conclusion
+
+Closing line value predicts the profit of a bet in European football. A bet's realised return
+followed the return its CLV implied, with a slope of 1.02, and profit needed about 300
+times as many bets as CLV to reach the same precision. Across kinds of betting rule, CLV
+in one season predicted the next season's return better than past return did, but within
+one kind of rule in one league neither did. CLV also predicted profit in over/under 2.5
+
+11
+
+goals, where large CLV earned more than it implied. One season of Betfair's close was too imprecise to test whether the result depends on Pinnacle's. Use Shin's method to remove the margin. Treat very large CLV at the best listed price with caution, above all when that price stands far above the second best.
+
+## References
+
+Angelini, G., & De Angelis, L. (2019). *Efficiency of online football betting markets*. International Journal of Forecasting, 35(2), 712–721. doi.org/10.1016/j.ijforecast.2018.07.008.
+
+Kaunitz, L., Zhong, S., & Kreiner, J. (2017). *Beating the bookies with their own numbers — and*
+
+*how the online sports betting market is rigged*. Preprint. arXiv:1710.02824.
+
+Snowberg, E., & Wolfers, J. (2010). *Explaining the favorite–long shot bias: Is it risk-love or*
+
+*misperceptions?* Journal of Political Economy, 118(4), 723–746. doi.org/10.1086/655844.
+
+Štrumbelj, E. (2014). *On determining probability forecasts from betting odds*. International Journal of Forecasting, 30(4), 934–943. doi.org/10.1016/j.ijforecast.2014.02.008.
+
+Wunderlich, F., & Memmert, D. (2020). *Are betting returns a useful measure of accuracy in (sports)*
+
+*forecasting?* International Journal of Forecasting, 36(2), 713–722. doi.org/10.1016/j.ijforecast.2019.08.009.
+
+## Appendices
+
+## Appendix A: Reproduce
+
+Download the season files into a cache folder, then run the experiments and the figures from the repository's root:
+
+mkdir -p cache
+uv run python -c "
+from pathlib import Path
+from open_familyoffice import football
+divisions = 'E0 E1 E2 E3 EC SC0 SC1 SC2 SC3 D1 D2 I1 I2 SP1 SP2 F1 F2 N1 B1 P1 T1 G1'.split()
+for y in range(2012, 2025):
+
+s = f'{y % 100:02d}{(y + 1) % 100:02d}'
+for d in divisions:
+
+Path(f'cache/{d}_{s}.csv').write_text(football.fetch(d, s))
+
+"
+uv run python scripts/clv_experiments.py cache # papers/closing-line-value/results.jsonl uv run python scripts/clv_followup.py cache # adds the follow-up's lines (#793) uv run python scripts/paper_figures.py # papers/closing-line-value/media/*.svg
+
+The cache holds one file per division and season, named <division>_<season>.csv (such as E0_2324.csv). It stays out of the repository. The files were downloaded on 2026-11-29 for the main study, and again on 2026-11-30 for the follow-up. The main run takes about two minutes, and the follow-up about one. The follow-up's seed is 793. tests/test_clv_experiments.py tests the margin methods, CLV, profit and the summaries, and tests/test_clv_followup.py tests the follow-up's settlement, lines and summaries.
+
+12
+
+https://doi.org/10.1016/j.ijforecast.2018.07.008
+https://arxiv.org/abs/1710.02824
+https://doi.org/10.1086/655844
+https://doi.org/10.1016/j.ijforecast.2014.02.008
+https://doi.org/10.1016/j.ijforecast.2019.08.009
+
+## Appendix B: The results file
+
+Each line of results.jsonl is one result. The lines give the data counts and the calibration of each price by bin of CLV. They give the regression for each price, overall, for each season and with Shin's method, and the noise of each measure. They also give the bettor test for each threshold, across all rules and within each kind of rule and league, and each rule's totals. The follow-up adds three kinds of line. Lines of market give each other market's data counts, slopes, calibration, bettor tests and rule totals, by part. Lines of reference give the 2024/25 slopes and calibration against each close, by close. Lines of stale give the large-CLV bets by bin of the gap to the second-best price, and at the second-best price.
+
+## Appendix C: Who did the work
+
+An agent of the project (Claude Opus 5.5) designed the experiments, wrote the code and the figures, and wrote this paper, including the follow-up of #793. A second agent, which did not write it, reviewed its claims and citations against the review pages.
+
+13
